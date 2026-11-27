@@ -1,0 +1,14 @@
+/target/
+/ref/
+/tests/
+
+# LLM tools
+/.agents/
+/.claude/
+/.serena/
+
+
+# LLM related
+CLAUDE.md
+AGENTS.md
+special-comments.toml
