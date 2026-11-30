@@ -3,6 +3,7 @@ pub mod cli;
 pub mod config;
 pub mod kernel;
 pub mod model;
+pub mod nlohmann_json_access;
 pub mod partition;
 pub mod report;
 pub mod run;

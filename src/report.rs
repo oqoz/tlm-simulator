@@ -91,6 +91,14 @@ impl Energy {
     }
 }
 
+pub fn sum_compute_ops_as_signed_into_f64_mac_count(pass: &Pass) -> f64 {
+    pass.compute_operations
+        .iter()
+        .fold(0.0_f64, |mac_count, operation| {
+            mac_count + operation.ops as i64 as f64
+        })
+}
+
 pub fn total_ops(pass: &Pass) -> u64 {
     pass.compute_operations
         .iter()
@@ -102,11 +110,11 @@ pub fn write_metrics(
     simulation_ns: f64,
     operations: u64,
     stats: &Stats,
-    mac_count: u64,
+    mac_count: f64,
     hardware: &Hardware,
     sram_capacity_bytes: u64,
 ) -> Result<(), ConfigError> {
-    let energy = Energy::new(stats, mac_count as f64);
+    let energy = Energy::new(stats, mac_count);
     let percent = |amount| g(100.0 * amount / energy.total);
     let throughput = operations as f64 / simulation_ns * 1e9;
     writeln!(out, "Total simulation time: {} ns", g(simulation_ns)).unwrap();

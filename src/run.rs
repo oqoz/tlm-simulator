@@ -94,8 +94,11 @@ pub fn run(arguments: Arguments) -> Result<(), Box<dyn Error>> {
     } else {
         let group_id = graph["group_id"].as_str().ok_or("Error parsing JSON files: [json.exception.type_error.302] type must be string, but is null")?;
         let partition_key = format!("layer_group_{group_id}");
-        let generated = partition::generate(graph, &placement, &partition_key, &hardware)?;
+        let mut generated = partition::generate(graph, &placement, &partition_key, &hardware)?;
         println!("✅ Internal pass_info generated");
+        if let Some(message) = generated.error_reported_after_generation_message.take() {
+            return Err(message.into());
+        }
         generated
     };
     let pass = if arguments.pass_mode != "internal" {
@@ -143,10 +146,13 @@ pub fn run(arguments: Arguments) -> Result<(), Box<dyn Error>> {
     }
     stats.sram_reads += generated.sram_reads;
     stats.sram_writes += generated.sram_writes;
-    let operations = if arguments.pass_mode == "external" {
-        report::total_ops(&pass)
+    let (operations, mac_count) = if arguments.pass_mode == "external" {
+        (
+            report::total_ops(&pass),
+            report::sum_compute_ops_as_signed_into_f64_mac_count(&pass),
+        )
     } else {
-        generated.operations
+        (generated.operations, generated.mac_count as f64)
     };
     let mut output = String::new();
     report::write_metrics(
@@ -154,7 +160,7 @@ pub fn run(arguments: Arguments) -> Result<(), Box<dyn Error>> {
         simulation_ns,
         operations,
         &stats,
-        generated.mac_count,
+        mac_count,
         &hardware,
         0,
     )?;
