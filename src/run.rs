@@ -104,7 +104,11 @@ pub fn run(arguments: Arguments) -> Result<(), Box<dyn Error>> {
     let pass = if arguments.pass_mode != "internal" {
         external_pass(&arguments.pass_info, &arguments.group).unwrap_or_else(|error| {
             eprintln!("❌ {error}");
-            Pass::default()
+            if arguments.pass_mode == "compare" {
+                generated.pass.clone()
+            } else {
+                Pass::default()
+            }
         })
     } else {
         generated.pass
@@ -146,6 +150,18 @@ pub fn run(arguments: Arguments) -> Result<(), Box<dyn Error>> {
     }
     stats.sram_reads += generated.sram_reads;
     stats.sram_writes += generated.sram_writes;
+    let compute_sram_counts_from_pass_info = if arguments.pass_mode == "external" {
+        let counts = report::ComputeSramCountsFromPassInfo::sum_over_compute_operations(&pass);
+        stats.sram_reads = stats
+            .sram_reads
+            .wrapping_add(counts.read_count_wrapping_sum);
+        stats.sram_writes = stats
+            .sram_writes
+            .wrapping_add(counts.write_count_wrapping_sum);
+        counts
+    } else {
+        report::ComputeSramCountsFromPassInfo::default()
+    };
     let (operations, mac_count) = if arguments.pass_mode == "external" {
         (
             report::total_ops(&pass),
@@ -162,6 +178,7 @@ pub fn run(arguments: Arguments) -> Result<(), Box<dyn Error>> {
         &stats,
         mac_count,
         &hardware,
+        &compute_sram_counts_from_pass_info,
         0,
     )?;
     print!("{output}");

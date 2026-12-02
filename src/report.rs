@@ -105,6 +105,38 @@ pub fn total_ops(pass: &Pass) -> u64 {
         .fold(0_u64, |total, op| total.wrapping_add(op.ops))
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ComputeSramCountsFromPassInfo {
+    pub read_count_wrapping_sum: u64,
+    pub write_count_wrapping_sum: u64,
+    pub read_count_signed_sum_as_f64: f64,
+    pub write_count_signed_sum_as_f64: f64,
+}
+
+impl ComputeSramCountsFromPassInfo {
+    pub fn sum_over_compute_operations(pass: &Pass) -> Self {
+        let mut counts = Self::default();
+        for operation in &pass.compute_operations {
+            let (read, write) = (
+                operation.sram_read_count_from_pass_info,
+                operation.sram_write_count_from_pass_info,
+            );
+            counts.read_count_wrapping_sum =
+                counts.read_count_wrapping_sum.wrapping_add(read as u64);
+            counts.write_count_wrapping_sum =
+                counts.write_count_wrapping_sum.wrapping_add(write as u64);
+            counts.read_count_signed_sum_as_f64 += read as f64;
+            counts.write_count_signed_sum_as_f64 += write as f64;
+        }
+        counts
+    }
+
+    fn is_reported(&self) -> bool {
+        self.read_count_signed_sum_as_f64 != 0.0 || self.write_count_signed_sum_as_f64 != 0.0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn write_metrics(
     out: &mut String,
     simulation_ns: f64,
@@ -112,6 +144,7 @@ pub fn write_metrics(
     stats: &Stats,
     mac_count: f64,
     hardware: &Hardware,
+    compute_sram_counts_from_pass_info: &ComputeSramCountsFromPassInfo,
     sram_capacity_bytes: u64,
 ) -> Result<(), ConfigError> {
     let energy = Energy::new(stats, mac_count);
@@ -132,6 +165,18 @@ pub fn write_metrics(
         g(E_SRAM_WRITE)
     )
     .unwrap();
+    if compute_sram_counts_from_pass_info.is_reported() {
+        let compute = compute_sram_counts_from_pass_info;
+        writeln!(
+            out,
+            "    SRAM compute:  rd={}, wr={} | SRAM transfer: rd={}, wr={}",
+            g(compute.read_count_signed_sum_as_f64),
+            g(compute.write_count_signed_sum_as_f64),
+            g(stats.sram_reads as f64 - compute.read_count_signed_sum_as_f64),
+            g(stats.sram_writes as f64 - compute.write_count_signed_sum_as_f64)
+        )
+        .unwrap();
+    }
     writeln!(
         out,
         "  DRAM: {} ({}%) [rd={} @{}, wr={} @{}]",

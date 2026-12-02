@@ -221,6 +221,10 @@ pub struct ComputeOperation {
     pub ops: u64,
     #[serde(default)]
     pub node: String,
+    #[serde(default)]
+    pub sram_read_count_from_pass_info: i64,
+    #[serde(default)]
+    pub sram_write_count_from_pass_info: i64,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -324,10 +328,22 @@ impl Pass {
             });
         }
         for entry in optional_array(value, "compute_operations")? {
+            let core = integer(field(entry, "core")?)? as usize;
+            let ops = integer(field(entry, "ops")?)?;
+            let node = optional_string(entry, "node")?;
+            let optional_count = |key: &str| -> Result<i64, String> {
+                entry
+                    .get(key)
+                    .map(integer)
+                    .transpose()
+                    .map(|count| count.map_or(0, |value| value as i64))
+            };
             pass.compute_operations.push(ComputeOperation {
-                core: integer(field(entry, "core")?)? as usize,
-                ops: integer(field(entry, "ops")?)?,
-                node: optional_string(entry, "node")?,
+                core,
+                ops,
+                node,
+                sram_read_count_from_pass_info: optional_count("sram_read")?,
+                sram_write_count_from_pass_info: optional_count("sram_write")?,
             });
         }
         Ok(pass)

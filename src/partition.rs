@@ -6,8 +6,8 @@ use crate::config::{ComputeOperation, Hardware, Pass, Traffic};
 use crate::model::component::Kind;
 use crate::nlohmann_json_access::{
     at_like_nlohmann, get_integer_array_like_nlohmann, get_integer_like_nlohmann,
-    get_string_array_like_nlohmann, get_string_like_nlohmann, get_string_map_like_nlohmann,
-    index_or_null_like_nlohmann,
+    get_integer_treating_null_as_zero, get_string_array_like_nlohmann, get_string_like_nlohmann,
+    get_string_map_treating_null_as_empty, index_or_null_like_nlohmann,
 };
 
 type Tile = Vec<(usize, usize)>;
@@ -498,7 +498,6 @@ fn assign_compute_tiles(
                 sizes.extend(output.iter().copied().zip(shape.iter().copied()));
             }
         }
-        generated.operations += node.ops.unwrap_or(0) * 2;
         for (flat, &router) in part.router_ids.iter().enumerate() {
             let mut extent = sizes.clone();
             for (axis, &letter) in output.iter().enumerate() {
@@ -523,6 +522,7 @@ fn assign_compute_tiles(
                 core: router,
                 ops,
                 node: name.clone(),
+                ..ComputeOperation::default()
             });
             let slots = [
                 2 * volume(operands[0]),
@@ -692,7 +692,10 @@ fn read_every_edge_like_reference_pass_generation(
                 index_or_null_like_nlohmann(node, "input_edges")?;
             }
             get_string_like_nlohmann(at_like_nlohmann(node, "einsum_equation")?)?;
-            get_string_map_like_nlohmann(at_like_nlohmann(node, "partition_constraints")?)?;
+            get_string_map_treating_null_as_empty(at_like_nlohmann(
+                node,
+                "partition_constraints",
+            )?)?;
         }
         get_integer_array_like_nlohmann(at_like_nlohmann(
             index_or_null_like_nlohmann(tensors, &tensor_ref)?,
@@ -722,7 +725,7 @@ fn read_ops_of_every_node_like_reference(layer_group: &Value) -> Result<(), Stri
         return Ok(());
     };
     for node in node_entries.values() {
-        get_integer_like_nlohmann(at_like_nlohmann(node, "ops")?)?;
+        get_integer_treating_null_as_zero(at_like_nlohmann(node, "ops")?)?;
     }
     Ok(())
 }
@@ -827,7 +830,7 @@ pub fn generate(
             read_shape_of_representative_edge_like_reference(node, edges_value, tensors_value)
                 .map_err(json_error)?;
         let partition_constraints = at_like_nlohmann(node, "partition_constraints")
-            .and_then(get_string_map_like_nlohmann)
+            .and_then(get_string_map_treating_null_as_empty)
             .map_err(json_error)?;
         let (_, output) = einsum_equation.split_once("->").ok_or("invalid einsum")?;
         if partition_dims.len() != output.len() || count == 0 {
@@ -889,6 +892,9 @@ pub fn generate(
         ..Generated::default()
     };
     report_first_operand_without_matching_edge_like_reference(&graph, &partitions)?;
+    result.operations = graph.nodes.values().fold(0u64, |total_operations, node| {
+        total_operations.wrapping_add(node.ops.unwrap_or(0).wrapping_mul(2))
+    });
     result.pass.traffic = generate_traffic(&graph, &partitions)?;
     assign_compute_tiles(&graph, &partitions, &mut result)?;
     Ok(result)

@@ -74,6 +74,22 @@ pub fn get_string_array_like_nlohmann(value: &Value) -> Result<Vec<String>, Stri
     elements.iter().map(get_string_like_nlohmann).collect()
 }
 
+pub fn get_string_map_treating_null_as_empty(
+    value: &Value,
+) -> Result<BTreeMap<String, String>, String> {
+    if value.is_null() {
+        return Ok(BTreeMap::new());
+    }
+    get_string_map_like_nlohmann(value)
+}
+
+pub fn get_integer_treating_null_as_zero(value: &Value) -> Result<i64, String> {
+    if value.is_null() {
+        return Ok(0);
+    }
+    get_integer_like_nlohmann(value)
+}
+
 pub fn get_string_map_like_nlohmann(value: &Value) -> Result<BTreeMap<String, String>, String> {
     let Value::Object(entries) = value else {
         return Err(type_must_be("object", value));
