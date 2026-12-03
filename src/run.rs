@@ -138,6 +138,7 @@ pub fn run(arguments: Arguments) -> Result<(), Box<dyn Error>> {
             return Err(format!("\nFatal: router: wrong out_dest\nIn file: /home/sdlksy/git_workspace/NetTLM-DSE_public/simulator/include/hybrid_router.h:433\nIn process: router_{router}.main_thread @ {} {unit}\n\nInfo: (I99) simulation aborted", time_ps / value).into());
         }
         print_execution_time();
+        crate::execution_logs::write_execution_time_dram_access_and_flow_logs(&arguments.log_directory, &result, &pass)?;
         (result.simulation_ns(), result.stats)
     } else {
         print_execution_time();

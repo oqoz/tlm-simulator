@@ -213,6 +213,8 @@ pub struct Traffic {
     pub tensor_id: String,
     pub dst_list: Vec<usize>,
     pub bytes: u64,
+    #[serde(default)]
+    pub tile_ranges: Vec<(usize, u64, u64)>,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -314,10 +316,16 @@ impl Pass {
                 .transpose()?
                 .map(|id| id as i64);
             let tensor_id = optional_string(entry, "tensor_id")?;
+            let mut tile_ranges = Vec::new();
             for tile in optional_array(entry, "tile")? {
                 for key in ["dim", "start", "end"] {
                     integer(field(tile, key)?)?;
                 }
+                tile_ranges.push((
+                    integer(field(tile, "dim")?)? as usize,
+                    integer(field(tile, "start")?)?,
+                    integer(field(tile, "end")?)?,
+                ));
             }
             pass.traffic.push(Traffic {
                 flow_id,
@@ -325,6 +333,7 @@ impl Pass {
                 tensor_id,
                 dst_list,
                 bytes,
+                tile_ranges,
             });
         }
         for entry in optional_array(value, "compute_operations")? {
