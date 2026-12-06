@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use super::{FLIT_BYTES, FifoId, Flit, FlitKind, Mask, Port, World};
-use crate::kernel::{EventId, EventSet, Shared, Time, Wait};
+use crate::kernel::{EventId, Shared, Time, Wait};
 
 pub const READ: i32 = 1;
 pub const WRITE: i32 = 2;
@@ -352,7 +352,7 @@ pub async fn load_thread(s: Rc<Shared<World>>, id: usize) {
             c.is_dram(),
         )
     };
-    let turns = EventSet::new(&[turn, write_ready]);
+    let turns = s.get().kernel.event_set(&[turn, write_ready]);
     s.wait(Wait::Time(noc)).await;
     let mut boundary = true;
     loop {
