@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use super::{FifoId, Flit, FlitKind, Mask, Port, World};
-use crate::kernel::{EventId, EventSet, Shared, Time, Wait};
+use crate::kernel::{EventId, Shared, Time, Wait};
 
 pub const PORTS: usize = 5;
 pub const LOCAL: usize = 0;
@@ -9,6 +9,7 @@ pub const NORTH: usize = 1;
 pub const EAST: usize = 2;
 pub const SOUTH: usize = 3;
 pub const WEST: usize = 4;
+const ALL_PORTS: u8 = (1 << PORTS) - 1;
 
 pub struct Router {
     packet_flits: u32,
@@ -108,50 +109,62 @@ impl Router {
                 multicast |= bit;
             }
         }
-        let locked = self.locked;
-        let mut unicast = [0u8; PORTS];
-        let mut grant = [0u8; PORTS];
+        let unlocked_outputs = !self.locked & ALL_PORTS;
+        let outputs_with_free_slot =
+            num_free.iter().enumerate().fold(
+                0u8,
+                |mask, (o, &free)| if free != 0 { mask | 1 << o } else { mask },
+            );
+        let outputs_fitting_whole_packet =
+            num_free.iter().enumerate().fold(0u8, |mask, (o, &free)| {
+                if free >= self.packet_flits {
+                    mask | 1 << o
+                } else {
+                    mask
+                }
+            });
+        let mut unicast_candidate_inputs_of_output = [0u8; PORTS];
+        let mut result = [0u8; PORTS];
+        let mut outputs_taken_by_multicast = 0u8;
         for i in 0..PORTS {
             if valid >> i & 1 == 0 {
                 continue;
             }
-            let is_multicast = multicast >> i & 1 != 0;
-            let body = flits[i].kind != FlitKind::Head;
-            let mut requested = 0u8;
-            let mut granted = 0u8;
-            for (o, &free) in num_free.iter().enumerate() {
-                let bit = 1 << o;
-                let request = out_dest[i] & bit != 0;
-                let held = locked & bit != 0;
-                if request && !is_multicast {
-                    if free != 0 && !(!body && held) {
-                        unicast[i] |= bit;
-                    }
-                } else if request && is_multicast {
-                    requested |= bit;
-                    if body || (!held && free >= self.packet_flits) {
-                        granted |= bit;
-                    }
+            let requested_outputs = out_dest[i] & ALL_PORTS;
+            let is_body_or_tail = flits[i].kind != FlitKind::Head;
+            if multicast >> i & 1 == 0 {
+                let enterable_outputs = if is_body_or_tail {
+                    ALL_PORTS
+                } else {
+                    unlocked_outputs
+                };
+                let mut grantable_outputs =
+                    requested_outputs & outputs_with_free_slot & enterable_outputs;
+                while grantable_outputs != 0 {
+                    let o = grantable_outputs.trailing_zeros() as usize;
+                    unicast_candidate_inputs_of_output[o] |= 1 << i;
+                    grantable_outputs &= grantable_outputs - 1;
                 }
-            }
-            grant[i] = if requested == granted { granted } else { 0 };
-        }
-        let mut result = [0u8; PORTS];
-        for i in 0..PORTS {
-            let g = grant[i];
-            if g == 0 {
                 continue;
             }
-            for (o, slot) in result.iter_mut().enumerate() {
-                if g >> o & 1 != 0 {
-                    *slot |= 1 << i;
-                }
+            let acceptable_outputs = if is_body_or_tail {
+                ALL_PORTS
+            } else {
+                unlocked_outputs & outputs_fitting_whole_packet
+            };
+            let all_requested_outputs_acceptable = requested_outputs & !acceptable_outputs == 0;
+            if requested_outputs == 0
+                || !all_requested_outputs_acceptable
+                || requested_outputs & outputs_taken_by_multicast != 0
+            {
+                continue;
             }
-            for later in grant.iter_mut().skip(i + 1) {
-                let gj = *later;
-                if gj != 0 && (0..PORTS).any(|o| gj >> o & 1 != 0 && result[o] != 0) {
-                    *later = 0;
-                }
+            outputs_taken_by_multicast |= requested_outputs;
+            let mut granted_outputs = requested_outputs;
+            while granted_outputs != 0 {
+                let o = granted_outputs.trailing_zeros() as usize;
+                result[o] = 1 << i;
+                granted_outputs &= granted_outputs - 1;
             }
         }
         for (o, (slot, pointer)) in result
@@ -159,23 +172,18 @@ impl Router {
             .zip(self.round_robin.iter_mut())
             .enumerate()
         {
-            let mut candidates = 0u8;
-            for (i, mask) in unicast.iter().enumerate() {
-                if mask >> o & 1 != 0 {
-                    candidates |= 1 << i;
-                }
+            let candidates = unicast_candidate_inputs_of_output[o];
+            if candidates == 0 || *slot != 0 {
+                continue;
             }
-            if candidates != 0 && *slot == 0 {
-                let last = usize::from(*pointer);
-                for step in 1..=PORTS {
-                    let i = (last + step) % PORTS;
-                    if candidates >> i & 1 != 0 {
-                        *slot = 1 << i;
-                        *pointer = i as u8;
-                        break;
-                    }
-                }
-            }
+            let candidates_after_pointer = candidates & !((2u8 << *pointer) - 1);
+            let chosen_input = if candidates_after_pointer != 0 {
+                candidates_after_pointer.trailing_zeros()
+            } else {
+                candidates.trailing_zeros()
+            };
+            *slot = 1 << chosen_input;
+            *pointer = chosen_input as u8;
         }
         for (o, &m) in result.iter().enumerate() {
             if m == 0 {
@@ -309,9 +317,12 @@ pub async fn buf_log_thread(s: Rc<Shared<World>>, router: usize) {
         return;
     }
     let (half, ibuf, obuf, events) = {
-        let w = s.get();
-        let r = &w.routers[router];
-        (r.half, r.ibuf, r.obuf, EventSet::new(&r.fw_events))
+        let mut w = s.get();
+        let (half, ibuf, obuf, fw_events) = {
+            let r = &w.routers[router];
+            (r.half, r.ibuf, r.obuf, r.fw_events)
+        };
+        (half, ibuf, obuf, w.kernel.event_set(&fw_events))
     };
     loop {
         s.wait(Wait::Time(half)).await;

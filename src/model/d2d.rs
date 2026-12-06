@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use super::{FifoId, Flit, FlitKind, Port, World};
-use crate::kernel::{EventId, EventSet, Shared, Time, Wait};
+use crate::kernel::{EventId, Shared, Time, Wait};
 
 pub struct D2d {
     clk: Time,
@@ -172,9 +172,12 @@ pub async fn send_flit(s: Rc<Shared<World>>, station: usize, side: usize) {
 
 pub async fn buf_log_thread(s: Rc<Shared<World>>, station: usize) {
     let (half, buf, events) = {
-        let w = s.get();
-        let d = &w.d2ds[station];
-        (d.half, d.buf[0], EventSet::new(&d.port_events))
+        let mut w = s.get();
+        let (half, buf, port_events) = {
+            let d = &w.d2ds[station];
+            (d.half, d.buf[0], d.port_events)
+        };
+        (half, buf, w.kernel.event_set(&port_events))
     };
     loop {
         s.wait(Wait::Time(half)).await;
