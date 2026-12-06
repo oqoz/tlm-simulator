@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell, RefMut};
 use std::collections::VecDeque;
 use std::future::Future;
+use std::marker::PhantomData;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
@@ -16,14 +17,17 @@ pub struct ThreadId(u32);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ChannelId(pub u32);
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct EventSetId(u32);
+
 #[derive(Clone, Copy, Debug)]
-pub struct EventSet {
+struct EventSet {
     ids: [EventId; 5],
     len: u8,
 }
 
 impl EventSet {
-    pub fn new(events: &[EventId]) -> Self {
+    fn new(events: &[EventId]) -> Self {
         let mut ids = [EventId::default(); 5];
         ids[..events.len()].copy_from_slice(events);
         Self {
@@ -41,7 +45,7 @@ impl EventSet {
 pub enum Wait {
     Time(Time),
     Event(EventId),
-    Any(EventSet),
+    Any(EventSetId),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,6 +58,7 @@ enum Pending {
 struct Event {
     pending: Pending,
     threads: Vec<ThreadId>,
+    thread_owning_this_timeout: Option<ThreadId>,
 }
 
 struct TimedSlot {
@@ -72,17 +77,18 @@ enum Trigger {
 struct ThreadState {
     runnable: bool,
     trigger: Trigger,
-    or_events: Option<EventSet>,
+    or_events: Option<EventSetId>,
     timeout: EventId,
 }
 
 pub struct Kernel {
     now: Time,
     delta_count: u64,
-    heap: Vec<u32>,
+    heap: Vec<(Time, u32)>,
     slots: Vec<TimedSlot>,
     free_slots: Vec<u32>,
     events: Vec<Event>,
+    event_sets: Vec<EventSet>,
     delta_events: Vec<EventId>,
     push: Vec<ThreadId>,
     pop: VecDeque<ThreadId>,
@@ -101,10 +107,11 @@ impl Kernel {
         Self {
             now: 0,
             delta_count: 0,
-            heap: vec![0],
+            heap: vec![(0, 0)],
             slots: Vec::new(),
             free_slots: Vec::new(),
             events: Vec::new(),
+            event_sets: Vec::new(),
             delta_events: Vec::new(),
             push: Vec::new(),
             pop: VecDeque::new(),
@@ -126,13 +133,21 @@ impl Kernel {
         self.events.push(Event {
             pending: Pending::None,
             threads: Vec::new(),
+            thread_owning_this_timeout: None,
         });
+        id
+    }
+
+    pub fn event_set(&mut self, events: &[EventId]) -> EventSetId {
+        let id = EventSetId(self.event_sets.len() as u32);
+        self.event_sets.push(EventSet::new(events));
         id
     }
 
     fn add_thread(&mut self) -> ThreadId {
         let timeout = self.event();
         let id = ThreadId(self.threads.len() as u32);
+        self.events[timeout.0 as usize].thread_owning_this_timeout = Some(id);
         self.threads.push(ThreadState {
             runnable: false,
             trigger: Trigger::None,
@@ -160,47 +175,48 @@ impl Kernel {
     }
 
     fn time_of(&self, heap_index: usize) -> Time {
-        self.slots[self.heap[heap_index] as usize].time
+        self.heap[heap_index].0
     }
 
     fn heap_insert(&mut self, slot: u32) {
         let time = self.slots[slot as usize].time;
-        self.heap.push(0);
+        self.heap.push((0, 0));
         let mut i = self.heap.len() - 1;
         while i > 1 && self.time_of(i >> 1) > time {
             self.heap[i] = self.heap[i >> 1];
             i >>= 1;
         }
-        self.heap[i] = slot;
+        self.heap[i] = (time, slot);
     }
 
     fn heap_extract(&mut self) -> u32 {
-        let top = self.heap[1];
+        let top = self.heap[1].1;
         let last = self.heap.pop().unwrap_or_default();
         let n = self.heap.len() - 1;
         if n >= 1 {
-            self.heap[1] = last;
-            let mut i = 1;
+            let (sinking_time, _) = last;
+            let mut hole = 1;
             loop {
-                let l = i << 1;
+                let l = hole << 1;
                 if l > n {
                     break;
                 }
-                let mut largest = if self.time_of(l) < self.time_of(i) {
-                    l
-                } else {
-                    i
-                };
                 let r = l + 1;
-                if r <= n && self.time_of(r) < self.time_of(largest) {
-                    largest = r;
+                let (mut earliest_child, earliest_time) = if self.time_of(l) < sinking_time {
+                    (l, self.time_of(l))
+                } else {
+                    (hole, sinking_time)
+                };
+                if r <= n && self.time_of(r) < earliest_time {
+                    earliest_child = r;
                 }
-                if largest == i {
+                if earliest_child == hole {
                     break;
                 }
-                self.heap.swap(i, largest);
-                i = largest;
+                self.heap[hole] = self.heap[earliest_child];
+                hole = earliest_child;
             }
+            self.heap[hole] = last;
         }
         top
     }
@@ -261,6 +277,15 @@ impl Kernel {
 
     fn trigger(&mut self, event: EventId) {
         self.events[event.0 as usize].pending = Pending::None;
+        if let Some(thread) = self.events[event.0 as usize].thread_owning_this_timeout {
+            let state = &mut self.threads[thread.0 as usize];
+            if state.trigger == Trigger::Timeout && !state.runnable {
+                state.trigger = Trigger::None;
+                state.runnable = true;
+                self.push.push(thread);
+            }
+            return;
+        }
         let mut list = std::mem::take(&mut self.events[event.0 as usize].threads);
         if !list.is_empty() {
             let order = std::iter::once(0).chain((1..list.len()).rev());
@@ -271,8 +296,9 @@ impl Kernel {
                     continue;
                 }
                 if state.trigger == Trigger::OrList
-                    && let Some(set) = self.threads[thread.0 as usize].or_events.take()
+                    && let Some(set_id) = self.threads[thread.0 as usize].or_events.take()
                 {
+                    let set = self.event_sets[set_id.0 as usize];
                     for &other in set.as_slice().iter().rev() {
                         if other != event {
                             self.remove_waiter(other, thread);
@@ -304,19 +330,19 @@ impl Kernel {
                     self.heap_insert(slot);
                     self.events[timeout.0 as usize].pending = Pending::Timed(slot);
                 }
-                self.events[timeout.0 as usize].threads.push(thread);
                 self.threads[thread.0 as usize].trigger = Trigger::Timeout;
             }
             Wait::Event(event) => {
                 self.events[event.0 as usize].threads.push(thread);
                 self.threads[thread.0 as usize].trigger = Trigger::Event;
             }
-            Wait::Any(set) => {
+            Wait::Any(set_id) => {
+                let set = self.event_sets[set_id.0 as usize];
                 for &event in set.as_slice().iter().rev() {
                     self.events[event.0 as usize].threads.push(thread);
                 }
                 let state = &mut self.threads[thread.0 as usize];
-                state.or_events = Some(set);
+                state.or_events = Some(set_id);
                 state.trigger = Trigger::OrList;
             }
         }
@@ -345,7 +371,7 @@ impl Kernel {
 
     fn advance(&mut self) -> bool {
         loop {
-            while self.heap.len() > 1 && self.slots[self.heap[1] as usize].event.is_none() {
+            while self.heap.len() > 1 && self.slots[self.heap[1].1 as usize].event.is_none() {
                 let slot = self.heap_extract();
                 self.free_slots.push(slot);
             }
@@ -387,28 +413,28 @@ impl<M> Shared<M> {
     }
 
     pub fn wait(&self, wait: Wait) -> WaitFuture<'_, M> {
+        self.wait.set(Some(wait));
         WaitFuture {
-            shared: self,
-            wait: Some(wait),
+            waiting_on: PhantomData,
+            has_suspended_once: false,
         }
     }
 }
 
 pub struct WaitFuture<'a, M> {
-    shared: &'a Shared<M>,
-    wait: Option<Wait>,
+    waiting_on: PhantomData<&'a Shared<M>>,
+    has_suspended_once: bool,
 }
 
 impl<M> Future for WaitFuture<'_, M> {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
-        match self.wait.take() {
-            Some(wait) => {
-                self.shared.wait.set(Some(wait));
-                Poll::Pending
-            }
-            None => Poll::Ready(()),
+        if self.has_suspended_once {
+            Poll::Ready(())
+        } else {
+            self.has_suspended_once = true;
+            Poll::Pending
         }
     }
 }
@@ -656,7 +682,8 @@ mod tests {
         let e = events::<2>(&sim);
         let s = sim.shared();
         sim.spawn(async move {
-            s.wait(Wait::Any(EventSet::new(&e))).await;
+            let set = s.get().kernel.event_set(&e);
+            s.wait(Wait::Any(set)).await;
             mark(&s, 0);
             s.wait(Wait::Time(100)).await;
             mark(&s, 1);
