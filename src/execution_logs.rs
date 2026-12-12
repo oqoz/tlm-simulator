@@ -29,13 +29,23 @@ fn six_significant_digits_like_cpp_stream(value: f64) -> String {
     text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-pub fn write_execution_time_dram_access_and_flow_logs(log_directory: &str, outcome: &Outcome, pass: &Pass) -> io::Result<()> {
+pub fn write_execution_time_dram_access_and_flow_logs(
+    log_directory: &str,
+    outcome: &Outcome,
+    pass: &Pass,
+) -> io::Result<()> {
     let directory = Path::new(log_directory);
     fs::create_dir_all(directory)?;
-    let mut execution_time = String::from("component_name,component_type,router_id,pass_index,load_complete_ns,compute_complete_ns,store_complete_ns\n");
+    let mut execution_time = String::from(
+        "component_name,component_type,router_id,pass_index,load_complete_ns,compute_complete_ns,store_complete_ns\n",
+    );
     for &router in &outcome.completion_order {
         let log = &outcome.component_logs[router];
-        let type_name = if log.kind == Kind::Dram { "dram" } else { "core" };
+        let type_name = if log.kind == Kind::Dram {
+            "dram"
+        } else {
+            "core"
+        };
         execution_time.push_str(&format!(
             "{type_name}_{router},{type_name},{router},1,{},{},{}\n",
             nanoseconds_or_not_available(log.load_complete_at),
@@ -44,15 +54,28 @@ pub fn write_execution_time_dram_access_and_flow_logs(log_directory: &str, outco
         ));
     }
     fs::write(directory.join("execution_time.csv"), execution_time)?;
-    let mut dram_access = String::from("router_id,read_count(R),write_count(W),access_count(R+W),eff_BW\n");
-    for log in outcome.component_logs.iter().filter(|log| log.kind == Kind::Dram) {
+    let mut dram_access =
+        String::from("router_id,read_count(R),write_count(W),access_count(R+W),eff_BW\n");
+    for log in outcome
+        .component_logs
+        .iter()
+        .filter(|log| log.kind == Kind::Dram)
+    {
         let access_count = log.dram_read_flits + log.dram_write_flits;
         if access_count == 0 {
             continue;
         }
-        let last_complete_ps = [log.load_complete_at, log.store_complete_at].into_iter().flatten().max().unwrap_or(0);
+        let last_complete_ps = [log.load_complete_at, log.store_complete_at]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(0);
         let window_ns = last_complete_ps.saturating_sub(log.clock_period) as f64 / 1000.0;
-        let effective_bandwidth = if window_ns > 0.0 { (access_count * 32) as f64 / window_ns } else { 0.0 };
+        let effective_bandwidth = if window_ns > 0.0 {
+            (access_count * 32) as f64 / window_ns
+        } else {
+            0.0
+        };
         dram_access.push_str(&format!(
             "{},{},{},{},{}\n",
             log.router,
@@ -67,7 +90,9 @@ pub fn write_execution_time_dram_access_and_flow_logs(log_directory: &str, outco
         Some(time_ps) => format!("{:.6}", time_ps as f64 / 1000.0),
         None => "NA".into(),
     };
-    let mut flow_rows = String::from("flow_id,src,dst,tensor,amount,dim0,dim1,dim2,dim3,t_first_inject_ns,t_last_eject_ns\n");
+    let mut flow_rows = String::from(
+        "flow_id,src,dst,tensor,amount,dim0,dim1,dim2,dim3,t_first_inject_ns,t_last_eject_ns\n",
+    );
     for (flow_index, traffic) in pass.traffic.iter().enumerate() {
         let destinations: Vec<String> = traffic.dst_list.iter().map(ToString::to_string).collect();
         let mut ranges = vec![String::new(); 4];
@@ -87,8 +112,20 @@ pub fn write_execution_time_dram_access_and_flow_logs(log_directory: &str, outco
             ranges[1],
             ranges[2],
             ranges[3],
-            microsecond_text(outcome.flow_first_inject_at.get(flow_index).copied().flatten()),
-            microsecond_text(outcome.flow_last_eject_at.get(flow_index).copied().flatten()),
+            microsecond_text(
+                outcome
+                    .flow_first_inject_at
+                    .get(flow_index)
+                    .copied()
+                    .flatten()
+            ),
+            microsecond_text(
+                outcome
+                    .flow_last_eject_at
+                    .get(flow_index)
+                    .copied()
+                    .flatten()
+            ),
         ));
     }
     fs::write(directory.join("flowID.csv"), flow_rows)

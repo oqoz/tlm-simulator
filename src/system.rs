@@ -213,10 +213,22 @@ async fn control_thread(s: Rc<Shared<World>>, workload: Rc<Workload>) {
 }
 
 pub fn simulate(hw: &Hardware, pass: &Pass, clocks: &Clocks) -> Outcome {
+    simulate_with_execution_log_collection(hw, pass, clocks, true)
+}
+
+pub(crate) fn simulate_with_execution_log_collection(
+    hw: &Hardware,
+    pass: &Pass,
+    clocks: &Clocks,
+    collect_execution_logs: bool,
+) -> Outcome {
     let workload = Rc::new(Workload::new(pass, hw.routers()));
     let mut world = build(hw, clocks);
-    world.flow_first_inject_at = vec![None; pass.traffic.len()];
-    world.flow_last_eject_at = vec![None; pass.traffic.len()];
+    world.collect_execution_logs = collect_execution_logs;
+    if collect_execution_logs {
+        world.flow_first_inject_at = vec![None; pass.traffic.len()];
+        world.flow_last_eject_at = vec![None; pass.traffic.len()];
+    }
     let (routers, stations) = (world.routers.len(), world.d2ds.len());
     let mut sim = Simulator::new(world);
     let s = sim.shared();
@@ -263,21 +275,24 @@ pub fn simulate(hw: &Hardware, pass: &Pass, clocks: &Clocks) -> Outcome {
         },
         stats: w.stats.clone(),
         invalid_route: w.invalid_route,
-        component_logs: w
-            .components
-            .iter()
-            .enumerate()
-            .map(|(router, c)| ComponentLog {
-                router,
-                kind: c.kind,
-                clock_period: c.clk,
-                load_complete_at: c.load_complete_at,
-                compute_complete_at: c.compute_complete_at,
-                store_complete_at: c.store_complete_at,
-                dram_read_flits: c.dram_read_flits,
-                dram_write_flits: c.dram_write_flits,
-            })
-            .collect(),
+        component_logs: if collect_execution_logs {
+            w.components
+                .iter()
+                .enumerate()
+                .map(|(router, c)| ComponentLog {
+                    router,
+                    kind: c.kind,
+                    clock_period: c.clk,
+                    load_complete_at: c.load_complete_at,
+                    compute_complete_at: c.compute_complete_at,
+                    store_complete_at: c.store_complete_at,
+                    dram_read_flits: c.dram_read_flits,
+                    dram_write_flits: c.dram_write_flits,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
         completion_order: w.completion_order.clone(),
         flow_first_inject_at: w.flow_first_inject_at.clone(),
         flow_last_eject_at: w.flow_last_eject_at.clone(),

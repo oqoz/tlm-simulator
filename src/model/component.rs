@@ -174,10 +174,12 @@ impl World {
         c.load_done = c.load_ops.is_empty();
         c.compute_done = c.ops == 0;
         c.store_done = c.store_ops.is_empty();
-        c.load_complete_at = None;
-        c.compute_complete_at = None;
-        c.store_complete_at = None;
-        c.completion_recorded = false;
+        if self.collect_execution_logs {
+            c.load_complete_at = None;
+            c.compute_complete_at = None;
+            c.store_complete_at = None;
+            c.completion_recorded = false;
+        }
         let (noc, clk) = (c.noc, c.clk);
         let (load, compute, store) = (!c.load_done, !c.compute_done, !c.store_done);
         let (ev_load, ev_compute, ev_store) = (c.start_load, c.start_compute, c.start_store);
@@ -310,10 +312,10 @@ pub async fn output_handler_thread(s: Rc<Shared<World>>, id: usize) {
                 let acked = {
                     let mut w = s.get();
                     w.stats.hops += 1;
-                    let now = w.kernel.now();
-                    if let Some(first) = w.flow_first_inject_at.get_mut(flit.flow as usize) {
-                        if first.is_none() {
-                            *first = Some(now);
+                    if w.collect_execution_logs && flit.kind == FlitKind::Head {
+                        let now = w.kernel.now();
+                        if let Some(first) = w.flow_first_inject_at.get_mut(flit.flow as usize) {
+                            first.get_or_insert(now);
                         }
                     }
                     w.forward(router, flit);
@@ -410,16 +412,17 @@ pub async fn load_thread(s: Rc<Shared<World>>, id: usize) {
                     let mut w = s.get();
                     if dram {
                         w.stats.dram_writes += 1;
-                        w.components[id].dram_write_flits += 1;
+                        if w.collect_execution_logs {
+                            w.components[id].dram_write_flits += 1;
+                        }
                     } else {
                         w.stats.sram_writes += 1;
                     }
-                }
-                if flit.kind == FlitKind::Tail {
-                    let mut w = s.get();
-                    let now = w.kernel.now();
-                    if let Some(last) = w.flow_last_eject_at.get_mut(flit.flow as usize) {
-                        *last = Some(last.map_or(now, |previous| previous.max(now)));
+                    if w.collect_execution_logs && flit.kind == FlitKind::Tail {
+                        let now = w.kernel.now();
+                        if let Some(last) = w.flow_last_eject_at.get_mut(flit.flow as usize) {
+                            *last = Some(last.map_or(now, |previous| previous.max(now)));
+                        }
                     }
                 }
                 s.wait(Wait::Time(clk)).await;
@@ -437,10 +440,11 @@ pub async fn load_thread(s: Rc<Shared<World>>, id: usize) {
                         w.kernel.notify(turn, 0);
                     }
                     if complete {
-                        let now = w.kernel.now();
                         w.components[id].load_done = true;
-                        w.components[id].load_complete_at = Some(now);
-                        w.record_completion_if_complete(id);
+                        if w.collect_execution_logs {
+                            w.components[id].load_complete_at = Some(w.kernel.now());
+                            w.record_completion_if_complete(id);
+                        }
                     }
                     let c = &w.components[id];
                     (c.load_done, c.flag_tail)
@@ -475,12 +479,13 @@ pub async fn compute_thread(s: Rc<Shared<World>>, id: usize) {
             s.wait(Wait::Time(delay as Time)).await;
         }
         let mut w = s.get();
-        let now = w.kernel.now();
         w.components[id].compute_done = true;
-        if ops != 0 {
-            w.components[id].compute_complete_at = Some(now);
+        if w.collect_execution_logs {
+            if ops != 0 {
+                w.components[id].compute_complete_at = Some(w.kernel.now());
+            }
+            w.record_completion_if_complete(id);
         }
-        w.record_completion_if_complete(id);
     }
 }
 
@@ -582,7 +587,9 @@ pub async fn store_thread(s: Rc<Shared<World>>, id: usize) {
                         let mut w = s.get();
                         if dram {
                             w.stats.dram_reads += 1;
-                            w.components[id].dram_read_flits += 1;
+                            if w.collect_execution_logs {
+                                w.components[id].dram_read_flits += 1;
+                            }
                         } else {
                             w.stats.sram_reads += 1;
                         }
@@ -600,9 +607,10 @@ pub async fn store_thread(s: Rc<Shared<World>>, id: usize) {
             }
         }
         let mut w = s.get();
-        let now = w.kernel.now();
         w.components[id].store_done = true;
-        w.components[id].store_complete_at = Some(now);
-        w.record_completion_if_complete(id);
+        if w.collect_execution_logs {
+            w.components[id].store_complete_at = Some(w.kernel.now());
+            w.record_completion_if_complete(id);
+        }
     }
 }
