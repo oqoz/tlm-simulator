@@ -12,7 +12,7 @@ pub struct Arguments {
     pub pass_info: String,
     pub pass_mode: String,
     pub mode: String,
-    pub log_directory: String,
+    pub log_directory: Option<String>,
 }
 
 impl Arguments {
@@ -25,7 +25,7 @@ impl Arguments {
             pass_info: String::new(),
             pass_mode: "external".into(),
             mode: "tlm".into(),
-            log_directory: "./logs/".into(),
+            log_directory: None,
         };
         let mut arguments: VecDeque<_> = arguments.collect();
         while let Some(argument) = arguments.pop_front() {
@@ -41,7 +41,14 @@ impl Arguments {
                     "--mode" => &mut input.mode,
                     "--pass-mode" | "--pass_mode" => &mut input.pass_mode,
                     "--pass_info" | "--pass-info" => &mut input.pass_info,
-                    "--log-dir" | "--log_dir" => &mut input.log_directory,
+                    "--log-dir" | "--log_dir" => {
+                        let mut log_directory = value.to_owned();
+                        if !log_directory.is_empty() && !log_directory.ends_with('/') {
+                            log_directory.push('/');
+                        }
+                        input.log_directory = Some(log_directory);
+                        continue;
+                    }
                     "--stats-window" => {
                         let value = value.trim_start();
                         if !value
@@ -76,7 +83,7 @@ impl Arguments {
         }
         if input.hardware.is_empty() {
             return Err(format!(
-                "Usage: {program}--hardware=<hardware.json> --group=<group_id> [--layer_group=<layer_group_X.json>] [--lp-sm=<LP-SM.json>] [--pass_info=<pass_info.json>] [--pass-mode=<internal|external|compare>] [--mode=<tlm|analytical>] [--log-dir=<path>]\nLegacy form also supported: {program} <layer_group_X.json> <LP-SM.json> <hardware.json> <group_id>\n\n  --group:    Group identifier (e.g., 'layer_group_0', 'layer_group_1')\n  --log-dir:  Directory for log files (default: ./logs/)"
+                "Usage: {program}--hardware=<hardware.json> --group=<group_id> [--layer_group=<layer_group_X.json>] [--lp-sm=<LP-SM.json>] [--pass_info=<pass_info.json>] [--pass-mode=<internal|external|compare>] [--mode=<tlm|analytical>] [--log-dir=<path>]\nLegacy form also supported: {program} <layer_group_X.json> <LP-SM.json> <hardware.json> <group_id>\n\n  --group:    Group identifier (e.g., 'layer_group_0', 'layer_group_1')\n  --log-dir:  Write TLM CSV logs to this directory"
             ));
         }
         if input.group.is_empty() {
@@ -119,9 +126,6 @@ impl Arguments {
                 input.pass_mode
             ));
         }
-        if !input.log_directory.is_empty() && !input.log_directory.ends_with('/') {
-            input.log_directory.push('/')
-        }
         Ok(input)
     }
 
@@ -137,7 +141,7 @@ impl Arguments {
             "Mode: {} | pass_mode: {} | log_dir: {}\n  Layer group: {}\n  LP-SM:       {}\n  Hardware:    {}\n  Group ID:    {}\n",
             self.mode.to_uppercase(),
             self.pass_mode,
-            self.log_directory,
+            self.log_directory.as_deref().unwrap_or("(none)"),
             file_or_none(&self.layer_group),
             file_or_none(&self.placement),
             self.hardware,
@@ -230,4 +234,26 @@ pub fn configuration_debug(hardware: &Value, partitions: &Value) -> String {
     }
     text.push_str("\n=== END CONFIG DEBUG ===\n");
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Arguments;
+
+    #[test]
+    fn log_directory_is_set_only_when_the_option_is_present() {
+        let required_arguments = ["--hardware=h", "--group=A", "--pass_info=p", "--mode=tlm"];
+        for (log_option, expected_directory) in [
+            (None, None),
+            (Some("--log-dir=./logs"), Some("./logs/")),
+            (Some("--log_dir=./logs/"), Some("./logs/")),
+        ] {
+            let arguments = required_arguments
+                .into_iter()
+                .chain(log_option)
+                .map(str::to_owned);
+            let parsed = Arguments::parse("tlm_sim", arguments).unwrap();
+            assert_eq!(parsed.log_directory.as_deref(), expected_directory);
+        }
+    }
 }

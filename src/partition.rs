@@ -454,6 +454,11 @@ fn generate_traffic(
                     tensor_id: tensor.clone(),
                     dst_list: destinations.into_iter().collect(),
                     bytes,
+                    tile_ranges: piece
+                        .iter()
+                        .enumerate()
+                        .map(|(dimension, (lo, hi))| (dimension, *lo as u64, *hi as u64))
+                        .collect(),
                 });
             }
         }

@@ -123,7 +123,13 @@ pub fn run(arguments: Arguments) -> Result<(), Box<dyn Error>> {
     };
     let (mut simulation_ns, mut stats) = if arguments.mode == "tlm" {
         let clocks = Clocks::from_clock_strings(&hardware.clock_strings)?;
-        let result = system::simulate(&hardware, &pass, &clocks);
+        let log_directory = arguments.log_directory.as_deref();
+        let result = system::simulate_with_execution_log_collection(
+            &hardware,
+            &pass,
+            &clocks,
+            log_directory.is_some(),
+        );
         if let Some((router, time_ps)) = result.invalid_route {
             let (value, unit) = [
                 (1_000_000_000_000, "s"),
@@ -138,6 +144,13 @@ pub fn run(arguments: Arguments) -> Result<(), Box<dyn Error>> {
             return Err(format!("\nFatal: router: wrong out_dest\nIn file: /home/sdlksy/git_workspace/NetTLM-DSE_public/simulator/include/hybrid_router.h:433\nIn process: router_{router}.main_thread @ {} {unit}\n\nInfo: (I99) simulation aborted", time_ps / value).into());
         }
         print_execution_time();
+        if let Some(log_directory) = log_directory {
+            crate::execution_logs::write_execution_time_dram_access_and_flow_logs(
+                log_directory,
+                &result,
+                &pass,
+            )?;
+        }
         (result.simulation_ns(), result.stats)
     } else {
         print_execution_time();

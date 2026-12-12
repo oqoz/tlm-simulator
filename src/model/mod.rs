@@ -51,6 +51,7 @@ pub struct Flit {
     pub flits: u16,
     pub bytes: u16,
     pub mask: Mask,
+    pub flow: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -102,6 +103,10 @@ pub struct World {
     pub control: Control,
     pub invalid_route: Option<(usize, Time)>,
     pub stats: Stats,
+    pub(crate) collect_execution_logs: bool,
+    pub completion_order: Vec<usize>,
+    pub flow_first_inject_at: Vec<Option<Time>>,
+    pub flow_last_eject_at: Vec<Option<Time>>,
 }
 
 impl Model for World {
@@ -136,6 +141,10 @@ impl World {
             control: Control::default(),
             invalid_route: None,
             stats: Stats::default(),
+            collect_execution_logs: false,
+            completion_order: Vec::new(),
+            flow_first_inject_at: Vec::new(),
+            flow_last_eject_at: Vec::new(),
         }
     }
 

@@ -27,3 +27,6 @@ The switch arbitrates multicast requests first. A multicast head flit advances w
 - `--mode=analytical` estimates latency from the maximum time required by any link, local port, or compute operation.
 - `--pass-mode=internal` generates the workload from a layer group and its LP-SM placement. `external` reads the workload from `pass_info.json`. `compare` uses the external workload for timing and the internally generated workload for operation counts and compute energy accounting.
 
+In TLM mode, `--log-dir=<path>` writes `execution_time.csv`, `dram_access.csv`,
+and `flowID.csv` to the specified directory. Omit the option to run without CSV
+logging.
