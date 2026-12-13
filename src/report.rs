@@ -1,6 +1,8 @@
 use std::fmt::Write;
 
-use crate::config::{ConfigError, Hardware, Pass, parse_time_ns};
+use serde::Serialize;
+
+use crate::config::Hardware;
 use crate::model::Stats;
 
 pub const E_SRAM_READ: f64 = 0.315255 * 32.0;
@@ -91,68 +93,81 @@ impl Energy {
     }
 }
 
-pub fn sum_compute_ops_as_signed_into_f64_mac_count(pass: &Pass) -> f64 {
-    pass.compute_operations
-        .iter()
-        .fold(0.0_f64, |mac_count, operation| {
-            mac_count + operation.ops as i64 as f64
-        })
+#[derive(Clone, Copy, Serialize)]
+pub(crate) struct Metrics {
+    pub(crate) latency_ns: f64,
+    operations: u64,
+    throughput_ops_per_s: f64,
+    energy_mj: f64,
+    area_mm2: f64,
+    cost_usd: f64,
+    power_efficiency_ops_per_w: f64,
 }
 
-pub fn total_ops(pass: &Pass) -> u64 {
-    pass.compute_operations
-        .iter()
-        .fold(0_u64, |total, op| total.wrapping_add(op.ops))
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ComputeSramCountsFromPassInfo {
-    pub read_count_wrapping_sum: u64,
-    pub write_count_wrapping_sum: u64,
-    pub read_count_signed_sum_as_f64: f64,
-    pub write_count_signed_sum_as_f64: f64,
-}
-
-impl ComputeSramCountsFromPassInfo {
-    pub fn sum_over_compute_operations(pass: &Pass) -> Self {
-        let mut counts = Self::default();
-        for operation in &pass.compute_operations {
-            let (read, write) = (
-                operation.sram_read_count_from_pass_info,
-                operation.sram_write_count_from_pass_info,
-            );
-            counts.read_count_wrapping_sum =
-                counts.read_count_wrapping_sum.wrapping_add(read as u64);
-            counts.write_count_wrapping_sum =
-                counts.write_count_wrapping_sum.wrapping_add(write as u64);
-            counts.read_count_signed_sum_as_f64 += read as f64;
-            counts.write_count_signed_sum_as_f64 += write as f64;
+impl Metrics {
+    pub(crate) fn sequential(mut groups: impl Iterator<Item = Self>) -> Result<Self, &'static str> {
+        let mut total = groups.next().ok_or("cannot summarize an empty case")?;
+        for group in groups {
+            total.latency_ns += group.latency_ns;
+            total.operations = total
+                .operations
+                .checked_add(group.operations)
+                .ok_or("total operation count overflow")?;
+            total.energy_mj += group.energy_mj;
+            total.area_mm2 = total.area_mm2.max(group.area_mm2);
+            total.cost_usd = total.cost_usd.max(group.cost_usd);
         }
-        counts
+        total.throughput_ops_per_s = total.operations as f64 / total.latency_ns * 1e9;
+        total.power_efficiency_ops_per_w = total.operations as f64 / (total.energy_mj / 1000.0);
+        Ok(total)
     }
 
-    fn is_reported(&self) -> bool {
-        self.read_count_signed_sum_as_f64 != 0.0 || self.write_count_signed_sum_as_f64 != 0.0
+    pub(crate) fn write_totals(&self, out: &mut String) {
+        writeln!(out, "Total simulation time: {} ns", g(self.latency_ns)).unwrap();
+        writeln!(out, "Total OPs: {}", self.operations).unwrap();
+        writeln!(
+            out,
+            "Total throughput: {} OPS",
+            g(self.throughput_ops_per_s)
+        )
+        .unwrap();
+    }
+
+    pub(crate) fn write_summary(&self, out: &mut String) {
+        writeln!(out, "== Summary ==").unwrap();
+        writeln!(out, "  Total energy consumption: {:.6} mJ", self.energy_mj).unwrap();
+        writeln!(out, "  Total area: {:.6} mm2", self.area_mm2).unwrap();
+        writeln!(out, "  Total monetary cost: {:.6} USD", self.cost_usd).unwrap();
+        let efficiency = if self.power_efficiency_ops_per_w.is_nan() {
+            "-nan".to_owned()
+        } else {
+            format!("{:.6}", self.power_efficiency_ops_per_w)
+        };
+        writeln!(out, "  Power efficiency: {efficiency} OPS/W").unwrap();
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn write_metrics(
+pub(crate) fn write_metrics(
     out: &mut String,
     simulation_ns: f64,
     operations: u64,
     stats: &Stats,
     mac_count: f64,
     hardware: &Hardware,
-    compute_sram_counts_from_pass_info: &ComputeSramCountsFromPassInfo,
-    sram_capacity_bytes: u64,
-) -> Result<(), ConfigError> {
+) -> Metrics {
     let energy = Energy::new(stats, mac_count);
     let percent = |amount| g(100.0 * amount / energy.total);
     let throughput = operations as f64 / simulation_ns * 1e9;
-    writeln!(out, "Total simulation time: {} ns", g(simulation_ns)).unwrap();
-    writeln!(out, "Total OPs: {operations}").unwrap();
-    writeln!(out, "Total throughput: {} OPS", g(throughput)).unwrap();
+    let mut metrics = Metrics {
+        latency_ns: simulation_ns,
+        operations,
+        throughput_ops_per_s: throughput,
+        energy_mj: energy.total_mj(),
+        area_mm2: 0.0,
+        cost_usd: 0.0,
+        power_efficiency_ops_per_w: throughput / (energy.total_mj() / 1000.0 / simulation_ns * 1e9),
+    };
+    metrics.write_totals(out);
     writeln!(out, "== Energy Breakdown ==").unwrap();
     writeln!(
         out,
@@ -165,18 +180,6 @@ pub fn write_metrics(
         g(E_SRAM_WRITE)
     )
     .unwrap();
-    if compute_sram_counts_from_pass_info.is_reported() {
-        let compute = compute_sram_counts_from_pass_info;
-        writeln!(
-            out,
-            "    SRAM compute:  rd={}, wr={} | SRAM transfer: rd={}, wr={}",
-            g(compute.read_count_signed_sum_as_f64),
-            g(compute.write_count_signed_sum_as_f64),
-            g(stats.sram_reads as f64 - compute.read_count_signed_sum_as_f64),
-            g(stats.sram_writes as f64 - compute.write_count_signed_sum_as_f64)
-        )
-        .unwrap();
-    }
     writeln!(
         out,
         "  DRAM: {} ({}%) [rd={} @{}, wr={} @{}]",
@@ -208,11 +211,12 @@ pub fn write_metrics(
         g(E_MAC)
     )
     .unwrap();
-    let capacity = sram_capacity_bytes.max(u64::from(CAP_SRAM_PER_CORE));
+    let capacity = u64::from(CAP_SRAM_PER_CORE);
     writeln!(out, "cap_sram_per_core: {capacity}").unwrap();
-    let noc_bandwidth = 32.0 / parse_time_ns(&hardware.clock_strings[0])?;
-    let nop_bandwidth = 32.0 / parse_time_ns(&hardware.clock_strings[1])?;
-    let dram_bandwidth = 32.0 / (parse_time_ns(&hardware.clock_strings[3])? / 3.0);
+    let periods = hardware.clock_periods_ns;
+    let noc_bandwidth = 32.0 / periods.noc;
+    let nop_bandwidth = 32.0 / periods.nop;
+    let dram_bandwidth = 32.0 / (periods.dram / 3.0);
     let d2d_area_per_bandwidth = 22973.934116571432;
     let sram_area = capacity as f64 * 0.7712;
     let mac_area = 1024.0 * 57.9;
@@ -299,21 +303,8 @@ pub fn write_metrics(
         g(ddr)
     )
     .unwrap();
-    let efficiency = throughput / (energy.total_mj() / 1000.0 / simulation_ns * 1e9);
-    writeln!(out, "== Summary ==").unwrap();
-    writeln!(
-        out,
-        "  Total energy consumption: {:.6} mJ",
-        energy.total_mj()
-    )
-    .unwrap();
-    writeln!(out, "  Total area: {total_area:.6} mm2").unwrap();
-    writeln!(out, "  Total monetary cost: {cost:.6} USD").unwrap();
-    let efficiency = if efficiency.is_nan() {
-        "-nan".to_owned()
-    } else {
-        format!("{efficiency:.6}")
-    };
-    writeln!(out, "  Power efficiency: {efficiency} OPS/W").unwrap();
-    Ok(())
+    metrics.area_mm2 = total_area;
+    metrics.cost_usd = cost;
+    metrics.write_summary(out);
+    metrics
 }

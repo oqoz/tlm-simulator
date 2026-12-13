@@ -5,7 +5,7 @@ use crate::kernel::{Shared, Simulator, Time, Wait};
 use crate::model::component::{self, Component, Kind, StoreOp};
 use crate::model::d2d::{self, D2d};
 use crate::model::router::{self, EAST, LOCAL, NORTH, PORTS, Router, SOUTH, WEST};
-use crate::model::{Mask, Port, Stats, World};
+use crate::model::{Connection, LinkTraffic, Mask, Port, Stats, World};
 
 const TICK: Time = 10_000;
 
@@ -67,6 +67,15 @@ pub struct ComponentLog {
 }
 
 #[derive(Clone, Debug)]
+pub struct LinkLog {
+    pub src_router: usize,
+    pub dst_router: usize,
+    pub crosses_chiplet_boundary: bool,
+    pub flits: u64,
+    pub payload_bytes: u64,
+}
+
+#[derive(Clone, Debug)]
 pub struct Outcome {
     pub start: Time,
     pub end: Time,
@@ -76,6 +85,7 @@ pub struct Outcome {
     pub completion_order: Vec<usize>,
     pub flow_first_inject_at: Vec<Option<Time>>,
     pub flow_last_eject_at: Vec<Option<Time>>,
+    pub link_logs: Vec<LinkLog>,
 }
 
 impl Outcome {
@@ -135,58 +145,70 @@ fn router_port(router: usize, port: usize) -> Port {
     }
 }
 
-fn build(hw: &Hardware, clocks: &Clocks) -> World {
+fn build(hw: &Hardware, clocks: &Clocks, links: &[Link]) -> World {
+    let mut router_connections = vec![[Connection::default(); PORTS]; hw.routers()];
+    for (id, connections) in router_connections.iter_mut().enumerate() {
+        let endpoint = Port::Component { id: id as u16 };
+        connections[LOCAL] = Connection::new(endpoint, endpoint);
+    }
+    let mut d2d_connections = Vec::new();
+    for link in links {
+        let a = router_port(link.a, link.port_a);
+        let b = router_port(link.b, link.port_b);
+        let (from_a, from_b) = if link.cross {
+            let station = d2d_connections.len() as u16;
+            // Side 0 carries A to B and acknowledges A. Side 1 carries B to A.
+            d2d_connections.push([Connection::new(b, a), Connection::new(a, b)]);
+            let side_a = Port::D2d { station, side: 0 };
+            let side_b = Port::D2d { station, side: 1 };
+            (
+                Connection::new(side_a, side_b),
+                Connection::new(side_b, side_a),
+            )
+        } else {
+            (Connection::new(b, b), Connection::new(a, a))
+        };
+        router_connections[link.a][link.port_a] = from_a;
+        router_connections[link.b][link.port_b] = from_b;
+    }
+
     let mut world = World::new(hw.body_flits_per_packet);
-    let n = hw.routers();
-    for r in 0..n {
+    for (id, connections) in router_connections.into_iter().enumerate() {
         let router = Router::new(
-            &mut world,
-            r,
+            &mut world.device_resources(),
+            id,
             hw.grid_x,
             hw.grid_y,
             1_000,
             hw.router_output_depth,
+            connections,
         );
         world.routers.push(router);
     }
-    for link in links(hw) {
-        if link.cross {
-            let station = world.d2ds.len() as u16;
-            let mut d = D2d::new(&mut world, clocks.noc, clocks.nop);
-            let side = |side: u8| Port::D2d { station, side };
-            world.routers[link.a].down[link.port_a] = side(0);
-            d.up[0] = router_port(link.a, link.port_a);
-            d.down[0] = router_port(link.b, link.port_b);
-            world.routers[link.b].up[link.port_b] = side(0);
-            world.routers[link.b].down[link.port_b] = side(1);
-            d.up[1] = router_port(link.b, link.port_b);
-            d.down[1] = router_port(link.a, link.port_a);
-            world.routers[link.a].up[link.port_a] = side(1);
-            world.d2ds.push(d);
-        } else {
-            world.routers[link.a].down[link.port_a] = router_port(link.b, link.port_b);
-            world.routers[link.b].up[link.port_b] = router_port(link.a, link.port_a);
-            world.routers[link.b].down[link.port_b] = router_port(link.a, link.port_a);
-            world.routers[link.a].up[link.port_a] = router_port(link.b, link.port_b);
-        }
+    for connections in d2d_connections {
+        let station = D2d::new(
+            &mut world.device_resources(),
+            clocks.noc,
+            clocks.nop,
+            connections,
+        );
+        world.d2ds.push(station);
     }
-    for (r, &kind) in hw.kinds.iter().enumerate().take(n) {
+    for (r, &kind) in hw.kinds.iter().enumerate().take(hw.routers()) {
         let clk = match kind {
             Kind::Dram => clocks.dram,
             Kind::Core | Kind::Unmapped => clocks.core,
         };
-        let mut c = Component::new(
-            &mut world,
+        let component = Component::new(
+            &mut world.device_resources(),
             r as u16,
             kind,
             clocks.noc,
             clk,
             hw.macs_per_core,
+            router_port(r, LOCAL),
         );
-        c.router = router_port(r, LOCAL);
-        world.components.push(c);
-        world.routers[r].down[LOCAL] = Port::Component { id: r as u16 };
-        world.routers[r].up[LOCAL] = Port::Component { id: r as u16 };
+        world.components.push(component);
     }
     world
 }
@@ -223,11 +245,13 @@ pub(crate) fn simulate_with_execution_log_collection(
     collect_execution_logs: bool,
 ) -> Outcome {
     let workload = Rc::new(Workload::new(pass, hw.routers()));
-    let mut world = build(hw, clocks);
+    let links = links(hw);
+    let mut world = build(hw, clocks, &links);
     world.collect_execution_logs = collect_execution_logs;
     if collect_execution_logs {
         world.flow_first_inject_at = vec![None; pass.traffic.len()];
         world.flow_last_eject_at = vec![None; pass.traffic.len()];
+        world.link_traffic = vec![[LinkTraffic::default(); PORTS]; world.routers.len()];
     }
     let (routers, stations) = (world.routers.len(), world.d2ds.len());
     let mut sim = Simulator::new(world);
@@ -296,5 +320,101 @@ pub(crate) fn simulate_with_execution_log_collection(
         completion_order: w.completion_order.clone(),
         flow_first_inject_at: w.flow_first_inject_at.clone(),
         flow_last_eject_at: w.flow_last_eject_at.clone(),
+        link_logs: if collect_execution_logs {
+            links
+                .into_iter()
+                .flat_map(|link| {
+                    let summarize = |src_router: usize, dst_router, port: usize| {
+                        let traffic = w.link_traffic[src_router][port];
+                        LinkLog {
+                            src_router,
+                            dst_router,
+                            crosses_chiplet_boundary: link.cross,
+                            flits: traffic.flits,
+                            payload_bytes: traffic.payload_bytes,
+                        }
+                    };
+                    [
+                        summarize(link.a, link.b, link.port_a),
+                        summarize(link.b, link.a, link.port_b),
+                    ]
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ClockPeriodsNs, Traffic};
+
+    #[test]
+    fn link_logs_count_multicast_flits_and_exact_payload_per_direction() {
+        let hardware = Hardware {
+            body_flits_per_packet: 16,
+            router_output_depth: 33,
+            grid_x: 3,
+            grid_y: 1,
+            clock_periods_ns: ClockPeriodsNs {
+                noc: 1.0,
+                nop: 2.0,
+                core: 1.0,
+                dram: 1.0,
+            },
+            cut_x: vec![2, 1],
+            cut_y: vec![1],
+            kinds: vec![Kind::Core; 3],
+            mapped_router_ids: vec![0, 1, 2],
+            macs_per_core: 1024,
+        };
+        let clocks = hardware.clock_periods_ns.to_picoseconds();
+        let pass = Pass {
+            traffic: vec![
+                Traffic {
+                    src: 0,
+                    dst_list: vec![1, 2],
+                    bytes: 33,
+                    ..Traffic::default()
+                },
+                Traffic {
+                    src: 2,
+                    dst_list: vec![0],
+                    bytes: 32,
+                    ..Traffic::default()
+                },
+            ],
+            ..Pass::default()
+        };
+        let logged = simulate(&hardware, &pass, &clocks);
+        let unlogged = simulate_with_execution_log_collection(&hardware, &pass, &clocks, false);
+        assert_eq!(logged.invalid_route, None);
+        assert_ne!(logged.end, Time::MAX);
+        assert_eq!(logged.end, unlogged.end);
+        assert!(unlogged.link_logs.is_empty());
+        let links: Vec<_> = logged
+            .link_logs
+            .iter()
+            .map(|link| {
+                (
+                    link.src_router,
+                    link.dst_router,
+                    link.crosses_chiplet_boundary,
+                    link.flits,
+                    link.payload_bytes,
+                )
+            })
+            .collect();
+        assert_eq!(
+            links,
+            [
+                (0, 1, false, 3, 33),
+                (1, 0, false, 2, 32),
+                (1, 2, true, 3, 33),
+                (2, 1, true, 2, 32),
+            ]
+        );
     }
 }

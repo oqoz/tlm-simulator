@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use super::{FifoId, Flit, FlitKind, Port, World};
-use crate::kernel::{EventId, Shared, Time, Wait};
+use super::{Connection, DeviceResources, FifoId, Flit, FlitKind, World};
+use crate::kernel::{EventId, Kernel, Shared, Time, Wait};
 
 pub struct D2d {
     clk: Time,
@@ -15,16 +15,20 @@ pub struct D2d {
     flag: [bool; 2],
     payload: [Flit; 2],
     packet_ready_at: [VecDeque<Time>; 2],
-    pub up: [Port; 2],
-    pub down: [Port; 2],
+    connections: [Connection; 2],
 }
 
 impl D2d {
-    pub fn new(world: &mut World, clk: Time, nop_clk: Time) -> Self {
-        let port_events = std::array::from_fn(|_| world.kernel.event());
-        let end_events = std::array::from_fn(|_| world.kernel.event());
-        let tail_events = std::array::from_fn(|_| world.kernel.event());
-        let buf = std::array::from_fn(|_| world.fifo(world.packet_flits + 1, clk, clk));
+    pub(crate) fn new(
+        resources: &mut DeviceResources<'_>,
+        clk: Time,
+        nop_clk: Time,
+        connections: [Connection; 2],
+    ) -> Self {
+        let port_events = std::array::from_fn(|_| resources.event());
+        let end_events = std::array::from_fn(|_| resources.event());
+        let tail_events = std::array::from_fn(|_| resources.event());
+        let buf = std::array::from_fn(|_| resources.fifo(resources.packet_flits() + 1, clk, clk));
         Self {
             clk,
             nop_clk,
@@ -36,24 +40,18 @@ impl D2d {
             flag: [false; 2],
             payload: [Flit::default(); 2],
             packet_ready_at: Default::default(),
-            up: [Port::None; 2],
-            down: [Port::None; 2],
+            connections,
         }
     }
-}
 
-impl World {
-    pub(super) fn d2d_receive(&mut self, station: usize, side: usize, flit: Flit) {
-        let d = &mut self.d2ds[station];
-        d.payload[side] = flit;
-        d.flag[side] = true;
-        let event = d.port_events[side];
-        self.kernel.notify(event, 0);
+    pub(super) fn receive(&mut self, side: usize, flit: Flit, kernel: &mut Kernel) {
+        self.payload[side] = flit;
+        self.flag[side] = true;
+        kernel.notify(self.port_events[side], 0);
     }
 
-    pub(super) fn d2d_end_request(&mut self, station: usize, side: usize) {
-        let event = self.d2ds[station].end_events[side];
-        self.kernel.notify(event, 0);
+    pub(super) fn acknowledge(&self, side: usize, kernel: &mut Kernel) {
+        kernel.notify(self.end_events[side], 0);
     }
 }
 
@@ -67,7 +65,7 @@ pub async fn recv_flit(s: Rc<Shared<World>>, station: usize, side: usize) {
             d.buf[side],
             d.port_events[side],
             d.tail_events[side],
-            d.up[side],
+            d.connections[side].reply_to,
         )
     };
     s.wait(Wait::Time(clk)).await;
@@ -126,7 +124,7 @@ pub async fn send_flit(s: Rc<Shared<World>>, station: usize, side: usize) {
             d.buf[side],
             d.end_events[side],
             d.tail_events[side],
-            d.down[side],
+            d.connections[side].send_to,
         )
     };
     s.wait(Wait::Time(clk)).await;

@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
-use crate::config::{ConfigError, Hardware, Pass, parse_time_ns};
+use crate::config::{Hardware, Pass};
 use crate::model::Stats;
 
 const FLIT_PAYLOAD_BYTES: u64 = 32;
@@ -13,13 +13,6 @@ type DirectedVirtualLink = (VirtualGridPosition, VirtualGridPosition);
 pub struct AnalyticalEstimate {
     pub simulation_ns: f64,
     pub stats: Stats,
-}
-
-struct ClockPeriodsNs {
-    noc: f64,
-    nop: f64,
-    core: f64,
-    dram: f64,
 }
 
 struct ChipletLayout {
@@ -108,13 +101,8 @@ fn xy_multicast_tree_links_on_virtual_grid(
     links
 }
 
-pub fn estimate(hardware: &Hardware, pass: &Pass) -> Result<AnalyticalEstimate, ConfigError> {
-    let clock_periods_ns = ClockPeriodsNs {
-        noc: parse_time_ns(&hardware.clock_strings[0])?,
-        nop: parse_time_ns(&hardware.clock_strings[1])?,
-        core: parse_time_ns(&hardware.clock_strings[2])?,
-        dram: parse_time_ns(&hardware.clock_strings[3])?,
-    };
+pub fn estimate(hardware: &Hardware, pass: &Pass) -> AnalyticalEstimate {
+    let clock_periods_ns = hardware.clock_periods_ns;
     let chiplet_layout = ChipletLayout::new(hardware);
     let router_count = hardware.routers();
     let mut flits_on_virtual_link: HashMap<DirectedVirtualLink, u64> = HashMap::new();
@@ -186,8 +174,8 @@ pub fn estimate(hardware: &Hardware, pass: &Pass) -> Result<AnalyticalEstimate, 
             operation.ops as i64 as f64 / f64::from(hardware.macs_per_core) * clock_periods_ns.core;
         longest_resource_time_ns = longest_resource_time_ns.max(compute_time_ns);
     }
-    Ok(AnalyticalEstimate {
+    AnalyticalEstimate {
         simulation_ns: longest_resource_time_ns,
         stats,
-    })
+    }
 }

@@ -5,9 +5,9 @@ pub mod router;
 use std::collections::VecDeque;
 
 use crate::kernel::{ChannelId, EventId, Kernel, Model, Time};
-use component::Component;
+use component::{Component, StoreOp};
 use d2d::D2d;
-use router::Router;
+use router::{PORTS, Router};
 
 pub const FLIT_BYTES: u64 = 32;
 pub const MAX_ROUTERS: usize = 256;
@@ -70,12 +70,67 @@ pub struct Fifo {
     pub written_event: EventId,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub enum Port {
+    #[default]
     None,
-    Router { router: u16, port: u8 },
-    D2d { station: u16, side: u8 },
-    Component { id: u16 },
+    Router {
+        router: u16,
+        port: u8,
+    },
+    D2d {
+        station: u16,
+        side: u8,
+    },
+    Component {
+        id: u16,
+    },
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Connection {
+    send_to: Port,
+    reply_to: Port,
+}
+
+impl Connection {
+    pub(crate) fn new(send_to: Port, reply_to: Port) -> Self {
+        Self { send_to, reply_to }
+    }
+}
+
+pub(crate) struct DeviceResources<'a> {
+    kernel: &'a mut Kernel,
+    fifos: &'a mut Vec<Fifo>,
+    packet_flits: u32,
+}
+
+impl DeviceResources<'_> {
+    fn event(&mut self) -> EventId {
+        self.kernel.event()
+    }
+
+    fn fifo(&mut self, size: u32, read_delay: Time, write_delay: Time) -> FifoId {
+        let read_event = self.event();
+        let written_event = self.event();
+        self.fifos.push(Fifo {
+            size,
+            buf: VecDeque::with_capacity(size as usize),
+            num_readable: 0,
+            num_read: 0,
+            num_written: 0,
+            pending: false,
+            read_delay,
+            write_delay,
+            read_event,
+            written_event,
+        });
+        FifoId((self.fifos.len() - 1) as u32)
+    }
+
+    fn packet_flits(&self) -> u32 {
+        self.packet_flits
+    }
 }
 
 #[derive(Default, Debug, Clone)]
@@ -86,6 +141,12 @@ pub struct Stats {
     pub sram_writes: u64,
     pub dram_reads: u64,
     pub dram_writes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LinkTraffic {
+    pub flits: u64,
+    pub payload_bytes: u64,
 }
 
 #[derive(Default)]
@@ -107,6 +168,7 @@ pub struct World {
     pub completion_order: Vec<usize>,
     pub flow_first_inject_at: Vec<Option<Time>>,
     pub flow_last_eject_at: Vec<Option<Time>>,
+    pub(crate) link_traffic: Vec<[LinkTraffic; PORTS]>,
 }
 
 impl Model for World {
@@ -145,25 +207,38 @@ impl World {
             completion_order: Vec::new(),
             flow_first_inject_at: Vec::new(),
             flow_last_eject_at: Vec::new(),
+            link_traffic: Vec::new(),
         }
     }
 
-    pub fn fifo(&mut self, size: u32, read_delay: Time, write_delay: Time) -> FifoId {
-        let read_event = self.kernel.event();
-        let written_event = self.kernel.event();
-        self.fifos.push(Fifo {
-            size,
-            buf: VecDeque::with_capacity(size as usize),
-            num_readable: 0,
-            num_read: 0,
-            num_written: 0,
-            pending: false,
-            read_delay,
-            write_delay,
-            read_event,
-            written_event,
-        });
-        FifoId((self.fifos.len() - 1) as u32)
+    pub(crate) fn device_resources(&mut self) -> DeviceResources<'_> {
+        DeviceResources {
+            kernel: &mut self.kernel,
+            fifos: &mut self.fifos,
+            packet_flits: self.packet_flits,
+        }
+    }
+
+    pub fn start_pass(
+        &mut self,
+        id: usize,
+        load_ops: Vec<(u16, u64)>,
+        ops: u32,
+        store_ops: Vec<StoreOp>,
+    ) {
+        self.components[id].start_pass(
+            &mut self.kernel,
+            load_ops,
+            ops,
+            store_ops,
+            self.collect_execution_logs,
+        );
+    }
+
+    fn record_completion_if_complete(&mut self, id: usize) {
+        if self.components[id].mark_complete() {
+            self.completion_order.push(id);
+        }
     }
 
     pub fn free(&self, id: FifoId) -> u32 {
@@ -220,12 +295,14 @@ impl World {
     pub fn forward(&mut self, to: Port, flit: Flit) {
         match to {
             Port::Router { router, port } => {
-                self.router_receive(usize::from(router), usize::from(port), flit)
+                self.routers[usize::from(router)].receive(usize::from(port), flit, &mut self.kernel)
             }
             Port::D2d { station, side } => {
-                self.d2d_receive(usize::from(station), usize::from(side), flit)
+                self.d2ds[usize::from(station)].receive(usize::from(side), flit, &mut self.kernel)
             }
-            Port::Component { id } => self.component_receive(usize::from(id), flit),
+            Port::Component { id } => {
+                self.components[usize::from(id)].receive(flit, &mut self.kernel)
+            }
             Port::None => panic!("flit sent to an unconnected port"),
         }
     }
@@ -233,12 +310,14 @@ impl World {
     pub fn end_request(&mut self, to: Port) {
         match to {
             Port::Router { router, port } => {
-                self.router_end_request(usize::from(router), usize::from(port))
+                self.routers[usize::from(router)].acknowledge(usize::from(port), &mut self.kernel)
             }
             Port::D2d { station, side } => {
-                self.d2d_end_request(usize::from(station), usize::from(side))
+                self.d2ds[usize::from(station)].acknowledge(usize::from(side), &mut self.kernel)
             }
-            Port::Component { id } => self.component_end_request(usize::from(id)),
+            Port::Component { id } => {
+                self.components[usize::from(id)].acknowledge(&mut self.kernel)
+            }
             Port::None => panic!("END_REQ sent to an unconnected port"),
         }
     }

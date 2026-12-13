@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use super::{FLIT_BYTES, FifoId, Flit, FlitKind, Mask, Port, World};
-use crate::kernel::{EventId, Shared, Time, Wait};
+use super::{DeviceResources, FLIT_BYTES, FifoId, Flit, FlitKind, Mask, Port, World};
+use crate::kernel::{EventId, Kernel, Shared, Time, Wait};
 
 pub const READ: i32 = 1;
 pub const WRITE: i32 = 2;
@@ -48,10 +48,10 @@ pub struct Component {
     flag_output_done: bool,
     flag_end_req: bool,
     payload: Option<Flit>,
-    pub router: Port,
-    pub load_ops: Vec<(u16, u64)>,
-    pub store_ops: Vec<StoreOp>,
-    pub ops: u32,
+    router: Port,
+    load_ops: Vec<(u16, u64)>,
+    store_ops: Vec<StoreOp>,
+    ops: u32,
     load_done: bool,
     compute_done: bool,
     store_done: bool,
@@ -64,8 +64,16 @@ pub struct Component {
 }
 
 impl Component {
-    pub fn new(world: &mut World, id: u16, kind: Kind, noc: Time, clk: Time, macs: u32) -> Self {
-        let mut event = || world.kernel.event();
+    pub(crate) fn new(
+        resources: &mut DeviceResources<'_>,
+        id: u16,
+        kind: Kind,
+        noc: Time,
+        clk: Time,
+        macs: u32,
+        router: Port,
+    ) -> Self {
+        let mut event = || resources.event();
         let start_load = event();
         let start_compute = event();
         let start_store = event();
@@ -77,13 +85,14 @@ impl Component {
         let end_req = event();
         let write_ready = event();
         let turn = event();
-        let ififo = world.fifo(world.packet_flits, 0, 0);
+        let packet_flits = resources.packet_flits();
+        let ififo = resources.fifo(packet_flits, 0, 0);
         let output_capacity = if kind == Kind::Dram {
-            2 * world.packet_flits
+            2 * packet_flits
         } else {
-            world.packet_flits
+            packet_flits
         };
-        let ofifo = world.fifo(output_capacity, 0, 0);
+        let ofifo = resources.fifo(output_capacity, 0, 0);
         Self {
             id,
             kind,
@@ -110,7 +119,7 @@ impl Component {
             flag_output_done: false,
             flag_end_req: false,
             payload: None,
-            router: Port::None,
+            router,
             load_ops: Vec::new(),
             store_ops: Vec::new(),
             ops: 0,
@@ -133,64 +142,55 @@ impl Component {
     pub fn complete(&self) -> bool {
         self.load_done && self.compute_done && self.store_done
     }
-}
 
-impl World {
-    pub(super) fn component_receive(&mut self, id: usize, flit: Flit) {
-        let c = &mut self.components[id];
-        c.payload = Some(flit);
-        c.flag_received = true;
-        let event = c.received;
-        self.kernel.notify(event, 0);
+    pub(super) fn receive(&mut self, flit: Flit, kernel: &mut Kernel) {
+        self.payload = Some(flit);
+        self.flag_received = true;
+        kernel.notify(self.received, 0);
     }
 
-    fn record_completion_if_complete(&mut self, id: usize) {
-        let c = &mut self.components[id];
-        if c.complete() && !c.completion_recorded {
-            c.completion_recorded = true;
-            self.completion_order.push(id);
+    pub(super) fn mark_complete(&mut self) -> bool {
+        if self.complete() && !self.completion_recorded {
+            self.completion_recorded = true;
+            return true;
         }
+        false
     }
 
-    pub(super) fn component_end_request(&mut self, id: usize) {
-        let c = &mut self.components[id];
-        c.flag_end_req = true;
-        let (ack, req) = (c.end_ack, c.end_req);
-        self.kernel.notify(ack, 0);
-        self.kernel.notify(req, 0);
+    pub(super) fn acknowledge(&mut self, kernel: &mut Kernel) {
+        self.flag_end_req = true;
+        kernel.notify(self.end_ack, 0);
+        kernel.notify(self.end_req, 0);
     }
 
-    pub fn start_pass(
+    pub(super) fn start_pass(
         &mut self,
-        id: usize,
+        kernel: &mut Kernel,
         load_ops: Vec<(u16, u64)>,
         ops: u32,
         store_ops: Vec<StoreOp>,
+        collect_logs: bool,
     ) {
-        let c = &mut self.components[id];
-        c.load_ops = load_ops;
-        c.ops = ops;
-        c.store_ops = store_ops;
-        c.load_done = c.load_ops.is_empty();
-        c.compute_done = c.ops == 0;
-        c.store_done = c.store_ops.is_empty();
-        if self.collect_execution_logs {
-            c.load_complete_at = None;
-            c.compute_complete_at = None;
-            c.store_complete_at = None;
-            c.completion_recorded = false;
+        self.load_ops = load_ops;
+        self.ops = ops;
+        self.store_ops = store_ops;
+        self.load_done = self.load_ops.is_empty();
+        self.compute_done = self.ops == 0;
+        self.store_done = self.store_ops.is_empty();
+        if collect_logs {
+            self.load_complete_at = None;
+            self.compute_complete_at = None;
+            self.store_complete_at = None;
+            self.completion_recorded = false;
         }
-        let (noc, clk) = (c.noc, c.clk);
-        let (load, compute, store) = (!c.load_done, !c.compute_done, !c.store_done);
-        let (ev_load, ev_compute, ev_store) = (c.start_load, c.start_compute, c.start_store);
-        if load {
-            self.kernel.notify(ev_load, noc);
+        if !self.load_done {
+            kernel.notify(self.start_load, self.noc);
         }
-        if compute {
-            self.kernel.notify(ev_compute, clk);
+        if !self.compute_done {
+            kernel.notify(self.start_compute, self.clk);
         }
-        if store {
-            self.kernel.notify(ev_store, noc);
+        if !self.store_done {
+            kernel.notify(self.start_store, self.noc);
         }
     }
 }

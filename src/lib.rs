@@ -4,7 +4,6 @@ pub mod config;
 pub mod execution_logs;
 pub mod kernel;
 pub mod model;
-pub mod nlohmann_json_access;
 pub mod partition;
 pub mod report;
 pub mod run;

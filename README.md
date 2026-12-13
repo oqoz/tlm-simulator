@@ -23,10 +23,28 @@ The switch arbitrates multicast requests first. A multicast head flit advances w
 
 ## 2. Execution
 
-- `--mode=tlm` simulates flit transfers, buffering, contention, and computation as discrete events.
-- `--mode=analytical` estimates latency from the maximum time required by any link, local port, or compute operation.
-- `--pass-mode=internal` generates the workload from a layer group and its LP-SM placement. `external` reads the workload from `pass_info.json`. `compare` uses the external workload for timing and the internally generated workload for operation counts and compute energy accounting.
+Run the example from the repository root.
 
-In TLM mode, `--log-dir=<path>` writes `execution_time.csv`, `dram_access.csv`,
-and `flowID.csv` to the specified directory. Omit the option to run without CSV
-logging.
+```sh
+cargo run --release -- --case=preset/model.json
+```
+
+To build the binary and run it directly, use these commands.
+
+```sh
+cargo build --release
+./target/release/tlm_sim --case=preset/model.json
+```
+
+### Arguments
+
+- `--case=<file>` loads the required case JSON. See [the example case](preset/model.json).
+- `--group=<id>` runs one layer group. Omit it to run all groups in file order.
+- `--mode=tlm|analytical` selects discrete-event simulation or a latency estimate. The default is `tlm`.
+- `--result-dir=<directory>` saves results there. Omit it for console-only output.
+- `--show-logs` enables TLM CSV logs and requires `--result-dir`. The default is `false`. Explicit `=true` and `=false` are accepted.
+
+### Result
+
+- `result.json` contains run and group metrics. `schema_version` identifies the JSON format.
+- With `--show-logs`, TLM also writes `execution_time.csv`, `dram_access.csv`, `flowID.csv`, and `link_stats.csv`. Multi-group runs put each group's CSVs in `groups/<id>/`.

@@ -1,10 +1,86 @@
+use std::fmt::Write as _;
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::Serialize;
 
 use crate::config::Pass;
 use crate::model::component::Kind;
+use crate::report::Metrics;
 use crate::system::Outcome;
+
+#[derive(Serialize)]
+pub(crate) struct GroupResult {
+    pub id: String,
+    #[serde(flatten)]
+    pub metrics: Metrics,
+}
+
+#[derive(Serialize)]
+struct RunResult<'a> {
+    schema_version: u32,
+    mode: &'a str,
+    pass_mode: &'static str,
+    #[serde(flatten)]
+    metrics: Metrics,
+    groups: &'a [GroupResult],
+}
+
+pub(crate) fn write_run_result(
+    directory: &Path,
+    mode: &str,
+    metrics: Metrics,
+    groups: &[GroupResult],
+) -> io::Result<()> {
+    let mut json = serde_json::to_vec_pretty(&RunResult {
+        schema_version: 1,
+        mode,
+        pass_mode: "internal",
+        metrics,
+        groups,
+    })?;
+    json.push(b'\n');
+    fs::create_dir_all(directory)?;
+
+    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let (temporary, mut file) = loop {
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!(".result.{}.{sequence}.tmp", std::process::id()));
+        match fs::File::create_new(&path) {
+            Ok(file) => break (path, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let written = file.write_all(&json);
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&temporary, directory.join("result.json")));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+pub(crate) fn write_tlm_logs(directory: &Path, outcome: &Outcome, pass: &Pass) -> io::Result<()> {
+    write_execution_logs(directory, outcome, pass)?;
+    let mut rows = String::from("src_router,dst_router,link_type,flits,payload_bytes\n");
+    for link in &outcome.link_logs {
+        let link_type = if link.crosses_chiplet_boundary {
+            "nop"
+        } else {
+            "noc"
+        };
+        writeln!(
+            rows,
+            "{},{},{link_type},{},{}",
+            link.src_router, link.dst_router, link.flits, link.payload_bytes
+        )
+        .unwrap();
+    }
+    fs::write(directory.join("link_stats.csv"), rows)
+}
 
 fn nanoseconds_or_not_available(time_ps: Option<u64>) -> String {
     match time_ps {
@@ -29,12 +105,7 @@ fn six_significant_digits_like_cpp_stream(value: f64) -> String {
     text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-pub fn write_execution_time_dram_access_and_flow_logs(
-    log_directory: &str,
-    outcome: &Outcome,
-    pass: &Pass,
-) -> io::Result<()> {
-    let directory = Path::new(log_directory);
+fn write_execution_logs(directory: &Path, outcome: &Outcome, pass: &Pass) -> io::Result<()> {
     fs::create_dir_all(directory)?;
     let mut execution_time = String::from(
         "component_name,component_type,router_id,pass_index,load_complete_ns,compute_complete_ns,store_complete_ns\n",

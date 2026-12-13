@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
-use super::{FifoId, Flit, FlitKind, Mask, Port, World};
-use crate::kernel::{EventId, Shared, Time, Wait};
+use super::{Connection, DeviceResources, FifoId, Flit, FlitKind, Mask, Port, World};
+use crate::kernel::{EventId, Kernel, Shared, Time, Wait};
 
 pub const PORTS: usize = 5;
 pub const LOCAL: usize = 0;
@@ -27,25 +27,25 @@ pub struct Router {
     multicast_state: u8,
     locked: u8,
     round_robin: [u8; PORTS],
-    pub down: [Port; PORTS],
-    pub up: [Port; PORTS],
+    connections: [Connection; PORTS],
     portmask: [Mask; PORTS],
 }
 
 impl Router {
-    pub fn new(
-        world: &mut World,
+    pub(crate) fn new(
+        resources: &mut DeviceResources<'_>,
         id: usize,
         grid_x: usize,
         grid_y: usize,
         clk: Time,
         output_depth: u32,
+        connections: [Connection; PORTS],
     ) -> Self {
-        let wake = world.kernel.event();
-        let end_events = std::array::from_fn(|_| world.kernel.event());
-        let fw_events = std::array::from_fn(|_| world.kernel.event());
-        let ibuf = std::array::from_fn(|_| world.fifo(1, 0, 0));
-        let obuf = std::array::from_fn(|_| world.fifo(output_depth, clk, clk));
+        let wake = resources.event();
+        let end_events = std::array::from_fn(|_| resources.event());
+        let fw_events = std::array::from_fn(|_| resources.event());
+        let ibuf = std::array::from_fn(|_| resources.fifo(1, 0, 0));
+        let obuf = std::array::from_fn(|_| resources.fifo(output_depth, clk, clk));
         let (x, y) = (id % grid_x, id / grid_x);
         let mut portmask = [Mask::default(); PORTS];
         for dst in 0..grid_x * grid_y {
@@ -64,7 +64,7 @@ impl Router {
             portmask[port] = portmask[port].with(dst);
         }
         Self {
-            packet_flits: world.packet_flits,
+            packet_flits: resources.packet_flits(),
             clk,
             half: (clk as f64 * 0.5 + 0.5) as Time,
             wake,
@@ -79,8 +79,7 @@ impl Router {
             multicast_state: 0,
             locked: 0,
             round_robin: [4; PORTS],
-            down: [Port::None; PORTS],
-            up: [Port::None; PORTS],
+            connections,
             portmask,
         }
     }
@@ -203,20 +202,16 @@ impl Router {
     }
 }
 
-impl World {
-    pub(super) fn router_receive(&mut self, router: usize, port: usize, flit: Flit) {
-        let r = &mut self.routers[router];
-        r.fw_payload[port] = flit;
-        r.fw_flag[port] = true;
-        let event = r.fw_events[port];
-        self.kernel.notify(event, 0);
+impl Router {
+    pub(super) fn receive(&mut self, port: usize, flit: Flit, kernel: &mut Kernel) {
+        self.fw_payload[port] = flit;
+        self.fw_flag[port] = true;
+        kernel.notify(self.fw_events[port], 0);
     }
 
-    pub(super) fn router_end_request(&mut self, router: usize, port: usize) {
-        let r = &mut self.routers[router];
-        r.end_flag[port] = true;
-        let event = r.end_events[port];
-        self.kernel.notify(event, 0);
+    pub(super) fn acknowledge(&mut self, port: usize, kernel: &mut Kernel) {
+        self.end_flag[port] = true;
+        kernel.notify(self.end_events[port], 0);
     }
 }
 
@@ -224,7 +219,13 @@ pub async fn recv_flit(s: Rc<Shared<World>>, router: usize, port: usize) {
     let (clk, ibuf, fw_event, wake, up) = {
         let w = s.get();
         let r = &w.routers[router];
-        (r.clk, r.ibuf[port], r.fw_events[port], r.wake, r.up[port])
+        (
+            r.clk,
+            r.ibuf[port],
+            r.fw_events[port],
+            r.wake,
+            r.connections[port].reply_to,
+        )
     };
     s.wait(Wait::Time(clk)).await;
     let mut zero = s.get().routers[router].fw_flag[port];
@@ -269,10 +270,17 @@ pub async fn recv_flit(s: Rc<Shared<World>>, router: usize, port: usize) {
 }
 
 pub async fn send_flit(s: Rc<Shared<World>>, router: usize, port: usize) {
-    let (clk, obuf, end_event, down) = {
+    let (clk, obuf, end_event, down, collect_link_traffic) = {
         let w = s.get();
         let r = &w.routers[router];
-        (r.clk, r.obuf[port], r.end_events[port], r.down[port])
+        let down = r.connections[port].send_to;
+        (
+            r.clk,
+            r.obuf[port],
+            r.end_events[port],
+            down,
+            w.collect_execution_logs && matches!(down, Port::Router { .. } | Port::D2d { .. }),
+        )
     };
     let nop = matches!(down, Port::D2d { .. });
     s.wait(Wait::Time(clk)).await;
@@ -293,6 +301,11 @@ pub async fn send_flit(s: Rc<Shared<World>>, router: usize, port: usize) {
             w.stats.hops += 1;
             if nop {
                 w.stats.nop_hops += 1;
+            }
+            if collect_link_traffic {
+                let traffic = &mut w.link_traffic[router][port];
+                traffic.flits += 1;
+                traffic.payload_bytes += u64::from(flit.bytes);
             }
             w.forward(down, flit);
             w.routers[router].end_flag[port]

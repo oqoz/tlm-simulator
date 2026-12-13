@@ -1,199 +1,132 @@
-use serde_json::Value;
 use std::error::Error;
 use std::fs;
+use std::path::Path;
 use std::time::Instant;
 
-use crate::cli::{Arguments, configuration_debug};
-use crate::config::{self, Clocks, Hardware, Pass};
-use crate::{analytical, partition, report, system};
+use crate::cli::{Arguments, Mode};
+use crate::config::Hardware;
+use crate::execution_logs::GroupResult;
+use crate::partition::{GroupPlan, case::Case};
+use crate::{analytical, execution_logs, report, system};
 
-fn read_document(path: &str, kind: &str) -> Result<Value, Box<dyn Error>> {
-    let bytes = fs::read(path).map_err(|_| format!("Error: Cannot open {kind} file: {path}"))?;
-    Ok(serde_json::from_slice(&bytes).map_err(|e| format!("Error parsing JSON files: {e}"))?)
-}
-
-fn external_pass(path: &str, group: &str) -> Result<Pass, String> {
-    let bytes = fs::read(path)
-        .map_err(|_| format!("Failed to parse pass_info.json: failed to open file: {path}"))?;
-    let document: Value = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("Failed to parse pass_info.json: {e}"))?;
-    let mut selected_pass = None;
-    for (key, value) in document
-        .as_object()
-        .ok_or("Failed to parse pass_info.json: Pass info file must be a JSON object")?
-    {
-        let pass = Pass::from_document(value)
-            .map_err(|error| format!("Failed to parse pass_info.json: {error}"))?;
-        if key == group {
-            selected_pass = Some(pass);
+fn simulate_group(
+    mode: Mode,
+    hardware: &Hardware,
+    group: &GroupPlan,
+    csv_directory: Option<&Path>,
+) -> Result<(report::Metrics, String), Box<dyn Error>> {
+    let mut output = String::new();
+    let (mut simulation_ns, mut stats) = match mode {
+        Mode::Tlm => {
+            let clocks = hardware.clock_periods_ns.to_picoseconds();
+            let outcome = system::simulate_with_execution_log_collection(
+                hardware,
+                &group.pass,
+                &clocks,
+                csv_directory.is_some(),
+            );
+            if let Some((router, time_ps)) = outcome.invalid_route {
+                return Err(format!(
+                    "layer group {:?}: router {router} has no route at {time_ps} ps",
+                    group.id
+                )
+                .into());
+            }
+            if let Some(csv_directory) = csv_directory {
+                execution_logs::write_tlm_logs(csv_directory, &outcome, &group.pass)?;
+            }
+            (outcome.simulation_ns(), outcome.stats)
         }
+        Mode::Analytical => {
+            let estimate = analytical::estimate(hardware, &group.pass);
+            (estimate.simulation_ns, estimate.stats)
+        }
+    };
+    if group.sram_capacity > 4_000_000 && mode == Mode::Tlm {
+        output.push_str(&format!("cap_sram_per_core: {}\n", group.sram_capacity));
+        simulation_ns *= 64000.0;
     }
-    selected_pass.ok_or_else(|| format!("pass_info.json missing group_id: {group}"))
+    stats.sram_reads += group.sram_reads;
+    stats.sram_writes += group.sram_writes;
+    let metrics = report::write_metrics(
+        &mut output,
+        simulation_ns,
+        group.operations,
+        &stats,
+        group.mac_count as f64,
+        hardware,
+    );
+    Ok((metrics, output))
 }
 
 pub fn run(arguments: Arguments) -> Result<(), Box<dyn Error>> {
     let start = Instant::now();
-    arguments.print_inputs();
-    let hardware_value = read_document(&arguments.hardware, "hardware")?;
-    let grid = &hardware_value["grid_config"];
-    let components = hardware_value["component_mapping"]
-        .as_array()
-        .map_or(0, Vec::len);
+    let result_directory = arguments.result_directory.as_deref();
+    let csv_directory =
+        result_directory.filter(|_| arguments.mode == Mode::Tlm && arguments.show_logs);
+    let case_path = arguments.case_path.display();
     println!(
-        "✅ Hardware parsed (grid={}x{}, components={components})",
-        grid["grid_x"], grid["grid_y"]
+        "Mode: {} | result_dir: {}\n  Case: {case_path}",
+        arguments.mode.to_string().to_uppercase(),
+        result_directory.map_or_else(|| "(none)".into(), |path| path.display().to_string()),
     );
-    println!("✅ Base config merged");
-    let mut placement = Value::Null;
-    let mut graph = Value::Null;
-    if arguments.pass_mode != "external" {
-        graph = read_document(&arguments.layer_group, "layer group")?;
-        let count = |name: &str| {
-            graph[name]
-                .as_array()
-                .map_or_else(|| graph[name].as_object().map_or(0, |m| m.len()), Vec::len)
-        };
-        println!(
-            "✅ Layer group parsed (group_id={}, compute_nodes={}, activation_nodes={})",
-            graph["group_id"],
-            count("compute_nodes"),
-            count("activation_nodes")
-        );
-        let document = read_document(&arguments.placement, "config")?;
-        placement = document["partitions"].clone();
-        println!(
-            "✅ LP-SM parsed (partition for {}: {})",
-            arguments.group,
-            if placement.get(&arguments.group).is_some() {
-                "found"
-            } else {
-                "missing"
-            }
-        );
-        println!("✅ Configs loaded");
+    if let Some(id) = &arguments.group {
+        println!("  Group ID: {id}");
     }
-    for (group, key, expected) in [
-        ("components", "num_cores", "number"),
-        ("components", "num_drams", "number"),
-        ("timing_config", "noc_clk_period", "string"),
-        ("timing_config", "nop_clk_period", "string"),
-        ("timing_config", "core_clk_period", "string"),
-        ("timing_config", "dram_clk_period", "string"),
-        ("chiplet_config", "cut_x", "array"),
-        ("chiplet_config", "cut_y", "array"),
-        ("core_config", "num_mac_units_per_core", "number"),
-    ] {
-        if hardware_value[group][key].is_null() {
-            return Err(format!("Error parsing JSON files: [json.exception.type_error.302] type must be {expected}, but is null").into());
-        }
-    }
-    let hardware = Hardware::from_value(hardware_value.clone())?;
-    let generated = if arguments.pass_mode == "external" {
-        println!("Skipping layer_group/config parsing for external pass_mode");
-        partition::Generated::default()
-    } else {
-        let group_id = graph["group_id"].as_str().ok_or("Error parsing JSON files: [json.exception.type_error.302] type must be string, but is null")?;
-        let partition_key = format!("layer_group_{group_id}");
-        let mut generated = partition::generate(graph, &placement, &partition_key, &hardware)?;
-        println!("✅ Internal pass_info generated");
-        if let Some(message) = generated.error_reported_after_generation_message.take() {
-            return Err(message.into());
-        }
-        generated
-    };
-    let pass = if arguments.pass_mode != "internal" {
-        external_pass(&arguments.pass_info, &arguments.group).unwrap_or_else(|error| {
-            eprintln!("❌ {error}");
-            if arguments.pass_mode == "compare" {
-                generated.pass.clone()
-            } else {
-                Pass::default()
-            }
-        })
-    } else {
-        generated.pass
-    };
-    print!("{}", configuration_debug(&hardware_value, &placement));
-    config::validate(&pass, &hardware)?;
-    let print_execution_time = || {
-        println!(
-            "Program Execution Time: {} ms\nSystemC simulation finished\nSimulation time resolution: 1 ps",
-            start.elapsed().as_millis()
-        );
-    };
-    let (mut simulation_ns, mut stats) = if arguments.mode == "tlm" {
-        let clocks = Clocks::from_clock_strings(&hardware.clock_strings)?;
-        let log_directory = arguments.log_directory.as_deref();
-        let result = system::simulate_with_execution_log_collection(
-            &hardware,
-            &pass,
-            &clocks,
-            log_directory.is_some(),
-        );
-        if let Some((router, time_ps)) = result.invalid_route {
-            let (value, unit) = [
-                (1_000_000_000_000, "s"),
-                (1_000_000_000, "ms"),
-                (1_000_000, "us"),
-                (1_000, "ns"),
-                (1, "ps"),
-            ]
-            .into_iter()
-            .find(|(scale, _)| time_ps % scale == 0)
-            .unwrap();
-            return Err(format!("\nFatal: router: wrong out_dest\nIn file: /home/sdlksy/git_workspace/NetTLM-DSE_public/simulator/include/hybrid_router.h:433\nIn process: router_{router}.main_thread @ {} {unit}\n\nInfo: (I99) simulation aborted", time_ps / value).into());
-        }
-        print_execution_time();
-        if let Some(log_directory) = log_directory {
-            crate::execution_logs::write_execution_time_dram_access_and_flow_logs(
-                log_directory,
-                &result,
-                &pass,
-            )?;
-        }
-        (result.simulation_ns(), result.stats)
-    } else {
-        print_execution_time();
-        let result = analytical::estimate(&hardware, &pass)?;
-        (result.simulation_ns, result.stats)
-    };
-    if generated.sram_capacity > 4_000_000 && arguments.mode == "tlm" {
-        println!("cap_sram_per_core: {}", generated.sram_capacity);
-        simulation_ns *= 64000.0;
-    }
-    stats.sram_reads += generated.sram_reads;
-    stats.sram_writes += generated.sram_writes;
-    let compute_sram_counts_from_pass_info = if arguments.pass_mode == "external" {
-        let counts = report::ComputeSramCountsFromPassInfo::sum_over_compute_operations(&pass);
-        stats.sram_reads = stats
-            .sram_reads
-            .wrapping_add(counts.read_count_wrapping_sum);
-        stats.sram_writes = stats
-            .sram_writes
-            .wrapping_add(counts.write_count_wrapping_sum);
-        counts
-    } else {
-        report::ComputeSramCountsFromPassInfo::default()
-    };
-    let (operations, mac_count) = if arguments.pass_mode == "external" {
-        (
-            report::total_ops(&pass),
-            report::sum_compute_ops_as_signed_into_f64_mac_count(&pass),
-        )
-    } else {
-        (generated.operations, generated.mac_count as f64)
-    };
+    println!();
+
+    let bytes = fs::read(&arguments.case_path)
+        .map_err(|error| format!("Cannot read case file {case_path}: {error}"))?;
+    let case: Case = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("Invalid case file {case_path}: {error}"))?;
+    let (hardware, plans) = case.prepare(arguments.group.as_deref())?;
+    let multiple_groups = plans.len() > 1;
+    let mut groups = Vec::with_capacity(plans.len());
     let mut output = String::new();
-    report::write_metrics(
-        &mut output,
-        simulation_ns,
-        operations,
-        &stats,
-        mac_count,
-        &hardware,
-        &compute_sram_counts_from_pass_info,
-        0,
-    )?;
+    for group in plans {
+        let group_directory = csv_directory
+            .filter(|_| multiple_groups)
+            .map(|directory| directory.join("groups").join(&group.id));
+        let (metrics, group_report) = simulate_group(
+            arguments.mode,
+            &hardware,
+            &group,
+            group_directory.as_deref().or(csv_directory),
+        )?;
+        if multiple_groups {
+            output.push_str(&format!(
+                "Layer group {}: {} ns\n",
+                group.id,
+                report::general(metrics.latency_ns, 10)
+            ));
+        } else {
+            output = group_report;
+        }
+        groups.push(GroupResult {
+            id: group.id,
+            metrics,
+        });
+    }
+    let metrics = if multiple_groups {
+        let metrics = report::Metrics::sequential(groups.iter().map(|group| group.metrics))?;
+        metrics.write_totals(&mut output);
+        metrics.write_summary(&mut output);
+        metrics
+    } else {
+        groups[0].metrics
+    };
+    println!(
+        "Program Execution Time: {} ms\nSimulation finished\nSimulation time resolution: 1 ps",
+        start.elapsed().as_millis()
+    );
+    if let Some(result_directory) = result_directory {
+        execution_logs::write_run_result(
+            result_directory,
+            &arguments.mode.to_string(),
+            metrics,
+            &groups,
+        )?;
+    }
     print!("{output}");
     Ok(())
 }
