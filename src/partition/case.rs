@@ -32,6 +32,7 @@ struct CaseHardware {
     clock_period_ns: ClockPeriodsNs,
     cut: ChipletCut,
     mac_units_per_core: Option<u32>,
+    body_flit: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -138,6 +139,10 @@ impl CaseHardware {
         if macs_per_core == 0 {
             return Err("mac_units_per_core must be positive".into());
         }
+        let body_flits_per_packet = u32::from(self.body_flit.unwrap_or(16));
+        if body_flits_per_packet == 0 {
+            return Err("body_flit must be positive".into());
+        }
         let grid_extent = |axis: &str, cuts: &[usize]| {
             cuts.iter()
                 .try_fold(0usize, |extent, &size| {
@@ -181,7 +186,6 @@ impl CaseHardware {
             .filter_map(|(router, &kind)| (kind != Kind::Unmapped).then_some(router))
             .collect();
         reject_chiplets_mixing_dram_and_cores(&self.cut.x, &self.cut.y, &kinds)?;
-        let body_flits_per_packet = 32;
         Ok(Hardware {
             body_flits_per_packet,
             router_output_depth: body_flits_per_packet + 1,
@@ -712,6 +716,8 @@ mod tests {
         .unwrap();
         let (hardware, groups) = case.prepare(Some("projection")).unwrap();
         assert_eq!(hardware.macs_per_core, 1024);
+        assert_eq!(hardware.body_flits_per_packet, 16);
+        assert_eq!(hardware.router_output_depth, 17);
         let [generated] = groups.as_slice() else {
             panic!("expected one group");
         };
@@ -809,6 +815,27 @@ mod tests {
         }))
         .unwrap()
         .into_hardware()
+    }
+
+    #[test]
+    fn body_flit_sets_the_packet_size() {
+        let hardware = |body_flit: serde_json::Value| {
+            serde_json::from_value::<CaseHardware>(json!({
+                "mapping": {"dram": [0], "core": [1]},
+                "clock_period_ns": {"noc": 1, "nop": 1, "core": 1, "dram": 1},
+                "cut": {"x": [1, 1], "y": [1]},
+                "body_flit": body_flit
+            }))
+            .map_err(|error| error.to_string())
+            .and_then(CaseHardware::into_hardware)
+        };
+        let explicit = hardware(json!(32)).unwrap();
+        assert_eq!(
+            (explicit.body_flits_per_packet, explicit.router_output_depth),
+            (32, 33)
+        );
+        assert!(hardware(json!(0)).unwrap_err().contains("body_flit"));
+        assert!(hardware(json!(70_000)).is_err());
     }
 
     #[test]

@@ -8,7 +8,7 @@ The hardware configuration defines a 2D mesh and maps cores and DRAM to routers.
 
 `cut.x` and `cut.y` give the chiplet widths and heights. A chiplet may hold DRAM or cores, but not both. A layer group whose cores need more than 4,000,000 bytes of SRAM each is rejected.
 
-The simulator divides traffic into packets with 32-byte data flits and advances simulated time until the participating components finish loading, computing, and storing. The report includes simulated latency, throughput, energy, and power efficiency. Energy counts SRAM and DRAM accesses, link hops, and MAC operations, each at a fixed energy per event. SRAM accesses during computation assume a 32×32 MAC array that keeps the second operand in place.
+The simulator divides traffic into packets of `body_flit` 32-byte data flits (16 when omitted) behind one head flit and advances simulated time until the participating components finish loading, computing, and storing. The report includes simulated latency, throughput, energy, and power efficiency. Energy counts SRAM and DRAM accesses, link hops, and MAC operations, each at a fixed energy per event. SRAM accesses during computation assume a 32×32 MAC array that keeps the second operand in place.
 
 ### 1-1. Routing Order
 

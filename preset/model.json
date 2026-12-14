@@ -12,7 +12,8 @@
       ]
     },
     "clock_period_ns": { "noc": 1, "nop": 1, "core": 0.25, "dram": 1 },
-    "cut": { "x": [1, 6, 1], "y": [3, 3] }
+    "cut": { "x": [1, 6, 1], "y": [3, 3] },
+    "body_flit": 32
   },
   "layer_groups": [
     {
