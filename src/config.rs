@@ -32,6 +32,8 @@ pub struct Clocks {
     pub dram: Time,
 }
 
+pub const SRAM_BYTES_PER_CORE: u64 = 4_000_000;
+
 #[derive(Clone, Debug)]
 pub struct Hardware {
     pub body_flits_per_packet: u32,

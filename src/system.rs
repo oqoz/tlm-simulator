@@ -179,7 +179,7 @@ fn build(hw: &Hardware, clocks: &Clocks, links: &[Link]) -> World {
             id,
             hw.grid_x,
             hw.grid_y,
-            1_000,
+            clocks.noc,
             hw.router_output_depth,
             connections,
         );
@@ -264,7 +264,6 @@ pub(crate) fn simulate_with_execution_log_collection(
         for p in 0..PORTS {
             sim.spawn(router::send_flit(Rc::clone(&s), r, p));
         }
-        sim.spawn(router::buf_log_thread(Rc::clone(&s), r));
     }
     sim.spawn(control_thread(Rc::clone(&s), Rc::clone(&workload)));
     for d in 0..stations {

@@ -333,6 +333,38 @@ fn generate_traffic(
     Ok(traffic)
 }
 
+/// SRAM reads and writes of one compute tile in 32-byte accesses, on a 32x32 MAC array that keeps the
+/// second operand in place: each row, 32-wide column block and 32-deep K block reads an input and a
+/// partial sum and writes the sum; without a contracted axis, each operand is read and the output written.
+fn compute_sram_accesses(
+    operands: &[&[u8]],
+    output: &[u8],
+    volume: impl Fn(&[u8]) -> u64,
+) -> (u64, u64) {
+    let (rows, columns) = output.split_last().map_or((1, 1), |(last, leading)| {
+        (volume(leading), volume(&[*last]).div_ceil(32))
+    });
+    let blocks = rows * columns;
+    let contracted: Vec<u8> = operands[0]
+        .iter()
+        .copied()
+        .filter(|axis| !output.contains(axis))
+        .collect();
+    if contracted.is_empty() {
+        return (operands.len() as u64 * blocks, blocks);
+    }
+    let k_blocks = volume(&contracted).div_ceil(32);
+    let second = operands.get(1).map_or(0, |operand| {
+        let kept: Vec<u8> = operand
+            .iter()
+            .copied()
+            .filter(|axis| output.contains(axis))
+            .collect();
+        volume(&kept)
+    });
+    ((2 * blocks + second) * k_blocks, blocks * k_blocks)
+}
+
 fn assign_compute_tiles(
     graph: &Graph,
     partitions: &BTreeMap<String, Partition>,
@@ -390,18 +422,9 @@ fn assign_compute_tiles(
             for (largest, size) in largest_slots.iter_mut().zip(slots) {
                 *largest = (*largest).max(size);
             }
-            if operands.len() == 2 && extent.keys().any(|c| !output.contains(c)) {
-                let second = operands[1]
-                    .iter()
-                    .copied()
-                    .filter(|c| !(operands[0].contains(c) && output.contains(c)))
-                    .collect::<Vec<_>>();
-                plan.sram_reads += volume(operands[0]).div_ceil(32)
-                    * 2
-                    * (extent[output.last().ok_or("empty output")?] as u64 / 32)
-                    + volume(&second).div_ceil(32);
-            }
-            plan.sram_writes += 1;
+            let (reads, writes) = compute_sram_accesses(&operands, output, volume);
+            plan.sram_reads += reads;
+            plan.sram_writes += writes;
         }
     }
     plan.sram_capacity = largest_slots.iter().sum();

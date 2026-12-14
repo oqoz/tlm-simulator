@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use serde::Deserialize;
 
@@ -6,7 +7,7 @@ use super::{
     Edge, Graph, GroupPlan, Node, Partition, Tensor, Transform, TransformChain,
     assign_compute_tiles, generate_traffic,
 };
-use crate::config::{ClockPeriodsNs, Hardware};
+use crate::config::{ClockPeriodsNs, Hardware, SRAM_BYTES_PER_CORE};
 use crate::model::MAX_ROUTERS;
 use crate::model::component::Kind;
 
@@ -179,6 +180,7 @@ impl CaseHardware {
             .enumerate()
             .filter_map(|(router, &kind)| (kind != Kind::Unmapped).then_some(router))
             .collect();
+        reject_chiplets_mixing_dram_and_cores(&self.cut.x, &self.cut.y, &kinds)?;
         let body_flits_per_packet = 32;
         Ok(Hardware {
             body_flits_per_packet,
@@ -193,6 +195,39 @@ impl CaseHardware {
             macs_per_core,
         })
     }
+}
+
+fn chiplet_ranges(cuts: &[usize]) -> Vec<Range<usize>> {
+    let mut start = 0;
+    cuts.iter()
+        .map(|&size| {
+            start += size;
+            start - size..start
+        })
+        .collect()
+}
+
+fn reject_chiplets_mixing_dram_and_cores(
+    cut_x: &[usize],
+    cut_y: &[usize],
+    kinds: &[Kind],
+) -> Result<(), String> {
+    let grid_x = cut_x.iter().sum::<usize>();
+    for rows in chiplet_ranges(cut_y) {
+        for columns in chiplet_ranges(cut_x) {
+            let holds = |wanted| {
+                rows.clone()
+                    .any(|y| columns.clone().any(|x| kinds[y * grid_x + x] == wanted))
+            };
+            if holds(Kind::Dram) && holds(Kind::Core) {
+                return Err(format!(
+                    "chiplet starting at column {}, row {} has both DRAM and cores",
+                    columns.start, rows.start
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Case {
@@ -353,6 +388,12 @@ impl LayerGroup {
             .any(|operation| operation.ops > u64::from(u32::MAX))
         {
             return Err("a compute tile exceeds the simulator's operation limit".into());
+        }
+        if result.sram_capacity > SRAM_BYTES_PER_CORE {
+            return Err(format!(
+                "a core needs {} bytes of SRAM, above the {SRAM_BYTES_PER_CORE} bytes per core",
+                result.sram_capacity
+            ));
         }
         Ok(result)
     }
@@ -703,7 +744,7 @@ mod tests {
                 "hardware": {
                     "mapping": {"dram": [0], "core": [1]},
                     "clock_period_ns": {"noc": 1, "nop": 1, "core": 0.25, "dram": 1},
-                    "cut": {"x": [2], "y": [1]}
+                    "cut": {"x": [1, 1], "y": [1]}
                 },
                 "layer_groups": ids.iter().map(|id| json!({"id": id, "nodes": {}})).collect::<Vec<_>>()
             }))
@@ -731,7 +772,7 @@ mod tests {
             serde_json::from_value(json!({
                 "mapping": {"dram": [3, 0], "core": core},
                 "clock_period_ns": {"noc": 1, "nop": 1, "core": 0.25, "dram": 1},
-                "cut": {"x": [2, 2], "y": [1]}
+                "cut": {"x": [1, 2, 1], "y": [1]}
             }))
             .unwrap()
         };
@@ -754,6 +795,130 @@ mod tests {
                 .into_hardware()
                 .unwrap_err()
                 .contains("outside the grid")
+        );
+    }
+
+    fn hardware_with(
+        mapping: serde_json::Value,
+        cut: serde_json::Value,
+    ) -> Result<Hardware, String> {
+        serde_json::from_value::<CaseHardware>(json!({
+            "mapping": mapping,
+            "clock_period_ns": {"noc": 1, "nop": 1, "core": 0.25, "dram": 1},
+            "cut": cut
+        }))
+        .unwrap()
+        .into_hardware()
+    }
+
+    #[test]
+    fn chiplets_mixing_dram_and_cores_are_rejected() {
+        let mixed = hardware_with(
+            json!({"dram": [0], "core": [1]}),
+            json!({"x": [2], "y": [1]}),
+        );
+        assert!(mixed.unwrap_err().contains("both DRAM and cores"));
+        let mixed_in_lower_right = hardware_with(
+            json!({"dram": [0, 5], "core": [1, 4]}),
+            json!({"x": [1, 2], "y": [1, 1]}),
+        );
+        assert!(
+            mixed_in_lower_right
+                .unwrap_err()
+                .contains("column 1, row 1 has both")
+        );
+        let with_empty_chiplet = hardware_with(
+            json!({"dram": [0], "core": [1]}),
+            json!({"x": [1, 1, 1], "y": [1]}),
+        );
+        assert!(with_empty_chiplet.is_ok());
+    }
+
+    #[test]
+    fn a_group_needing_more_sram_per_core_than_available_is_rejected() {
+        let case: Case = serde_json::from_value(json!({
+            "hardware": {
+                "mapping": {"dram": [0], "core": [1]},
+                "clock_period_ns": {"noc": 1, "nop": 1, "core": 0.25, "dram": 1},
+                "cut": {"x": [1, 1], "y": [1]}
+            },
+            "layer_groups": [{
+                "id": "large",
+                "nodes": {
+                    "activation": {
+                        "kind": "input", "axes": "ab", "shape": [1024, 1024],
+                        "placement": {"routers": [0]}
+                    },
+                    "matrix": {
+                        "kind": "weight", "axes": "bc", "shape": [1024, 1024],
+                        "placement": {"routers": [0]}
+                    },
+                    "product": {
+                        "kind": "compute", "einsum": "ab,bc->ac",
+                        "inputs": ["activation", "matrix"],
+                        "placement": {"routers": [1]}
+                    }
+                }
+            }]
+        }))
+        .unwrap();
+        let error = case.prepare(None).err().unwrap();
+        assert!(error.contains("bytes of SRAM"), "{error}");
+    }
+
+    #[test]
+    fn compute_sram_accesses_follow_a_32_by_32_weight_stationary_array() {
+        let single_core_group = |einsum: &str, operands: &[(&str, &[usize])]| -> (u64, u64) {
+            let mut nodes = serde_json::Map::new();
+            for (index, (axes, shape)) in operands.iter().enumerate() {
+                nodes.insert(
+                    format!("operand_{index}"),
+                    json!({"kind": "input", "axes": axes, "shape": shape, "placement": {"routers": [0]}}),
+                );
+            }
+            nodes.insert(
+                "result".into(),
+                json!({
+                    "kind": "compute", "einsum": einsum,
+                    "inputs": (0..operands.len()).map(|index| format!("operand_{index}")).collect::<Vec<_>>(),
+                    "placement": {"routers": [1]}
+                }),
+            );
+            let case: Case = serde_json::from_value(json!({
+                "hardware": {
+                    "mapping": {"dram": [0], "core": [1]},
+                    "clock_period_ns": {"noc": 1, "nop": 1, "core": 1, "dram": 1},
+                    "cut": {"x": [1, 1], "y": [1]}
+                },
+                "layer_groups": [{"id": "A", "nodes": nodes}]
+            }))
+            .unwrap();
+            let group = case.prepare(None).unwrap().1.remove(0);
+            (group.sram_reads, group.sram_writes)
+        };
+        // Expected values come from the term project's pass_info generator for the same tiles.
+        assert_eq!(
+            single_core_group("ab,bc->ac", &[("ab", &[128, 1000]), ("bc", &[1000, 150])]),
+            (45_760, 20_480)
+        );
+        assert_eq!(
+            single_core_group("ab,bc->ac", &[("ab", &[128, 1024]), ("bc", &[1024, 16])]),
+            (8_704, 4_096)
+        );
+        assert_eq!(
+            single_core_group(
+                "hsd,hdt->hst",
+                &[("hsd", &[8, 64, 64]), ("hdt", &[8, 64, 64])]
+            ),
+            (5_120, 2_048)
+        );
+        assert_eq!(
+            single_core_group("ab,ab->ab", &[("ab", &[128, 256]), ("ab", &[128, 256])]),
+            (2_048, 1_024)
+        );
+        assert_eq!(
+            single_core_group("ab->ab", &[("ab", &[128, 256])]),
+            (1_024, 1_024)
         );
     }
 }

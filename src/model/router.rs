@@ -14,7 +14,6 @@ const ALL_PORTS: u8 = (1 << PORTS) - 1;
 pub struct Router {
     packet_flits: u32,
     pub clk: Time,
-    half: Time,
     wake: EventId,
     end_events: [EventId; PORTS],
     fw_events: [EventId; PORTS],
@@ -66,7 +65,6 @@ impl Router {
         Self {
             packet_flits: resources.packet_flits(),
             clk,
-            half: (clk as f64 * 0.5 + 0.5) as Time,
             wake,
             end_events,
             fw_events,
@@ -319,34 +317,6 @@ pub async fn send_flit(s: Rc<Shared<World>>, router: usize, port: usize) {
             w.read(obuf);
         }
         s.wait(Wait::Time(clk)).await;
-    }
-}
-
-pub async fn buf_log_thread(s: Rc<Shared<World>>, router: usize) {
-    if !matches!(
-        std::env::var("SDL_BUF_LOG").as_deref(),
-        Ok("1" | "true" | "TRUE")
-    ) {
-        return;
-    }
-    let (half, ibuf, obuf, events) = {
-        let mut w = s.get();
-        let (half, ibuf, obuf, fw_events) = {
-            let r = &w.routers[router];
-            (r.half, r.ibuf, r.obuf, r.fw_events)
-        };
-        (half, ibuf, obuf, w.kernel.event_set(&fw_events))
-    };
-    loop {
-        s.wait(Wait::Time(half)).await;
-        let busy = {
-            let w = s.get();
-            ibuf.iter().chain(&obuf).any(|&fifo| w.available(fifo) > 0)
-        };
-        s.wait(Wait::Time(half)).await;
-        if !busy {
-            s.wait(Wait::Any(events)).await;
-        }
     }
 }
 

@@ -21,8 +21,6 @@ pub(crate) struct GroupResult {
 #[derive(Serialize)]
 struct RunResult<'a> {
     schema_version: u32,
-    mode: &'a str,
-    pass_mode: &'static str,
     #[serde(flatten)]
     metrics: Metrics,
     groups: &'a [GroupResult],
@@ -30,14 +28,11 @@ struct RunResult<'a> {
 
 pub(crate) fn write_run_result(
     directory: &Path,
-    mode: &str,
     metrics: Metrics,
     groups: &[GroupResult],
 ) -> io::Result<()> {
     let mut json = serde_json::to_vec_pretty(&RunResult {
-        schema_version: 1,
-        mode,
-        pass_mode: "internal",
+        schema_version: 2,
         metrics,
         groups,
     })?;

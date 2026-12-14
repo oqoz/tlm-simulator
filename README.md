@@ -4,9 +4,11 @@ Transaction Level Modeling Simulator - *Written in [Rust](https://rust-lang.org/
 
 ## 1. About
 
-The hardware configuration defines a 2D mesh and maps cores and DRAM to routers. Routers connect directly within a chiplet and through die-to-die links across chiplet boundaries.
+The hardware configuration defines a 2D mesh and maps cores and DRAM to routers. Routers connect directly within a chiplet and through die-to-die links across chiplet boundaries. Routers run at the `noc` clock.
 
-In TLM mode, the simulator divides traffic into packets with 32-byte data flits and advances simulated time until the participating components finish loading, computing, and storing. The report includes simulated latency, throughput, energy, area, and monetary cost.
+`cut.x` and `cut.y` give the chiplet widths and heights. A chiplet may hold DRAM or cores, but not both. A layer group whose cores need more than 4,000,000 bytes of SRAM each is rejected.
+
+The simulator divides traffic into packets with 32-byte data flits and advances simulated time until the participating components finish loading, computing, and storing. The report includes simulated latency, throughput, energy, and power efficiency. Energy counts SRAM and DRAM accesses, link hops, and MAC operations, each at a fixed energy per event. SRAM accesses during computation assume a 32×32 MAC array that keeps the second operand in place.
 
 ### 1-1. Routing Order
 
@@ -40,11 +42,10 @@ cargo build --release
 
 - `--case=<file>` loads the required case JSON. See [the example case](preset/model.json).
 - `--group=<id>` runs one layer group. Omit it to run all groups in file order.
-- `--mode=tlm|analytical` selects discrete-event simulation or a latency estimate. The default is `tlm`.
 - `--result-dir=<directory>` saves results there. Omit it for console-only output.
-- `--show-logs` enables TLM CSV logs and requires `--result-dir`. The default is `false`. Explicit `=true` and `=false` are accepted.
+- `--show-logs` enables CSV logs and requires `--result-dir`. The default is `false`. Explicit `=true` and `=false` are accepted.
 
 ### Result
 
 - `result.json` contains run and group metrics. `schema_version` identifies the JSON format.
-- With `--show-logs`, TLM also writes `execution_time.csv`, `dram_access.csv`, `flowID.csv`, and `link_stats.csv`. Multi-group runs put each group's CSVs in `groups/<id>/`.
+- With `--show-logs`, the simulator also writes `execution_time.csv`, `dram_access.csv`, `flowID.csv`, and `link_stats.csv`. Multi-group runs put each group's CSVs in `groups/<id>/`.

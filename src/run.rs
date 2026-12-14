@@ -3,58 +3,45 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use crate::cli::{Arguments, Mode};
+use crate::cli::Arguments;
 use crate::config::Hardware;
 use crate::execution_logs::GroupResult;
 use crate::partition::{GroupPlan, case::Case};
-use crate::{analytical, execution_logs, report, system};
+use crate::{execution_logs, report, system};
 
 fn simulate_group(
-    mode: Mode,
     hardware: &Hardware,
     group: &GroupPlan,
     csv_directory: Option<&Path>,
 ) -> Result<(report::Metrics, String), Box<dyn Error>> {
-    let mut output = String::new();
-    let (mut simulation_ns, mut stats) = match mode {
-        Mode::Tlm => {
-            let clocks = hardware.clock_periods_ns.to_picoseconds();
-            let outcome = system::simulate_with_execution_log_collection(
-                hardware,
-                &group.pass,
-                &clocks,
-                csv_directory.is_some(),
-            );
-            if let Some((router, time_ps)) = outcome.invalid_route {
-                return Err(format!(
-                    "layer group {:?}: router {router} has no route at {time_ps} ps",
-                    group.id
-                )
-                .into());
-            }
-            if let Some(csv_directory) = csv_directory {
-                execution_logs::write_tlm_logs(csv_directory, &outcome, &group.pass)?;
-            }
-            (outcome.simulation_ns(), outcome.stats)
-        }
-        Mode::Analytical => {
-            let estimate = analytical::estimate(hardware, &group.pass);
-            (estimate.simulation_ns, estimate.stats)
-        }
-    };
-    if group.sram_capacity > 4_000_000 && mode == Mode::Tlm {
-        output.push_str(&format!("cap_sram_per_core: {}\n", group.sram_capacity));
-        simulation_ns *= 64000.0;
+    let clocks = hardware.clock_periods_ns.to_picoseconds();
+    let outcome = system::simulate_with_execution_log_collection(
+        hardware,
+        &group.pass,
+        &clocks,
+        csv_directory.is_some(),
+    );
+    if let Some((router, time_ps)) = outcome.invalid_route {
+        return Err(format!(
+            "layer group {:?}: router {router} has no route at {time_ps} ps",
+            group.id
+        )
+        .into());
     }
+    if let Some(csv_directory) = csv_directory {
+        execution_logs::write_tlm_logs(csv_directory, &outcome, &group.pass)?;
+    }
+    let simulation_ns = outcome.simulation_ns();
+    let mut stats = outcome.stats;
     stats.sram_reads += group.sram_reads;
     stats.sram_writes += group.sram_writes;
+    let mut output = String::new();
     let metrics = report::write_metrics(
         &mut output,
         simulation_ns,
         group.operations,
         &stats,
         group.mac_count as f64,
-        hardware,
     );
     Ok((metrics, output))
 }
@@ -62,12 +49,10 @@ fn simulate_group(
 pub fn run(arguments: Arguments) -> Result<(), Box<dyn Error>> {
     let start = Instant::now();
     let result_directory = arguments.result_directory.as_deref();
-    let csv_directory =
-        result_directory.filter(|_| arguments.mode == Mode::Tlm && arguments.show_logs);
+    let csv_directory = result_directory.filter(|_| arguments.show_logs);
     let case_path = arguments.case_path.display();
     println!(
-        "Mode: {} | result_dir: {}\n  Case: {case_path}",
-        arguments.mode.to_string().to_uppercase(),
+        "result_dir: {}\n  Case: {case_path}",
         result_directory.map_or_else(|| "(none)".into(), |path| path.display().to_string()),
     );
     if let Some(id) = &arguments.group {
@@ -88,7 +73,6 @@ pub fn run(arguments: Arguments) -> Result<(), Box<dyn Error>> {
             .filter(|_| multiple_groups)
             .map(|directory| directory.join("groups").join(&group.id));
         let (metrics, group_report) = simulate_group(
-            arguments.mode,
             &hardware,
             &group,
             group_directory.as_deref().or(csv_directory),
@@ -120,12 +104,7 @@ pub fn run(arguments: Arguments) -> Result<(), Box<dyn Error>> {
         start.elapsed().as_millis()
     );
     if let Some(result_directory) = result_directory {
-        execution_logs::write_run_result(
-            result_directory,
-            &arguments.mode.to_string(),
-            metrics,
-            &groups,
-        )?;
+        execution_logs::write_run_result(result_directory, metrics, &groups)?;
     }
     print!("{output}");
     Ok(())

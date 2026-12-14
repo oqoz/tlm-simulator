@@ -1,26 +1,9 @@
-use std::fmt;
 use std::path::PathBuf;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    Tlm,
-    Analytical,
-}
-
-impl fmt::Display for Mode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Tlm => "tlm",
-            Self::Analytical => "analytical",
-        })
-    }
-}
 
 #[derive(Debug)]
 pub struct Arguments {
     pub case_path: PathBuf,
     pub group: Option<String>,
-    pub mode: Mode,
     pub result_directory: Option<PathBuf>,
     pub show_logs: bool,
 }
@@ -29,7 +12,6 @@ impl Arguments {
     pub fn parse(program: &str, arguments: impl Iterator<Item = String>) -> Result<Self, String> {
         let mut case_path = None;
         let mut group = None;
-        let mut mode = Mode::Tlm;
         let mut result_directory = None;
         let mut show_logs = false;
         for argument in arguments {
@@ -46,13 +28,6 @@ impl Arguments {
             match name {
                 "--case" => case_path = Some(PathBuf::from(value)),
                 "--group" => group = Some(value.to_owned()),
-                "--mode" => {
-                    mode = match value {
-                        "tlm" => Mode::Tlm,
-                        "analytical" => Mode::Analytical,
-                        _ => return Err(format!("Invalid mode {value:?}, use tlm or analytical")),
-                    };
-                }
                 "--result-dir" => result_directory = Some(PathBuf::from(value)),
                 "--show-logs" => {
                     show_logs = value.parse().map_err(|_| {
@@ -64,7 +39,7 @@ impl Arguments {
         }
         let case_path = case_path.ok_or_else(|| {
             format!(
-                "Usage: {program} --case=<case.json> [--group=<id>] [--mode=<tlm|analytical>] [--result-dir=<path> [--show-logs[=true|false]]]"
+                "Usage: {program} --case=<case.json> [--group=<id>] [--result-dir=<path> [--show-logs[=true|false]]]"
             )
         })?;
         if show_logs && result_directory.is_none() {
@@ -73,7 +48,6 @@ impl Arguments {
         Ok(Self {
             case_path,
             group,
-            mode,
             result_directory,
             show_logs,
         })
@@ -100,6 +74,7 @@ mod tests {
             "--stats-window=10",
             "--log-dir=./logs",
             "--log-level=full",
+            "--mode=tlm",
             "h",
         ] {
             assert!(parse(&["--case=model.json", option]).is_err(), "{option}");
@@ -107,23 +82,16 @@ mod tests {
     }
 
     #[test]
-    fn optional_arguments_select_a_group_mode_and_result_directory() {
+    fn optional_arguments_select_a_group_and_result_directory() {
         let defaults = parse(&["--case=model.json"]).unwrap();
         assert_eq!(defaults.case_path, PathBuf::from("model.json"));
         assert_eq!(defaults.group, None);
-        assert_eq!(defaults.mode, Mode::Tlm);
         assert_eq!(defaults.result_directory, None);
         assert!(!defaults.show_logs);
 
-        let selected = parse(&[
-            "--case=model.json",
-            "--group=A",
-            "--mode=analytical",
-            "--result-dir=./results",
-        ])
-        .unwrap();
+        let selected =
+            parse(&["--case=model.json", "--group=A", "--result-dir=./results"]).unwrap();
         assert_eq!(selected.group.as_deref(), Some("A"));
-        assert_eq!(selected.mode, Mode::Analytical);
         assert_eq!(selected.result_directory, Some(PathBuf::from("./results")));
         assert!(!selected.show_logs);
         assert!(parse(&["--case=model.json", "--result-dir="]).is_err());

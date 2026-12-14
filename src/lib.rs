@@ -1,4 +1,3 @@
-pub mod analytical;
 pub mod cli;
 pub mod config;
 pub mod execution_logs;
